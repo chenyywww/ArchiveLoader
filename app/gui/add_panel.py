@@ -91,9 +91,10 @@ class AddPanel(QWidget):
         title = QLabel("① 输入链接")
         title.setObjectName("stepTitle")
         hint = QLabel(
-            "每行一个，可混合粘贴作者主页和单个帖子链接：\n"
+            "每行一个，可混合粘贴：\n"
             "  作者主页：https://网站/服务/user/作者ID\n"
-            "  单个帖子：https://网站/服务/user/作者ID/post/帖子ID"
+            "  单个帖子：https://网站/服务/user/作者ID/post/帖子ID\n"
+            "  BOOTH 商品、店铺、分类页或搜索页（分类和搜索只读取粘贴的那一页）"
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
@@ -221,7 +222,7 @@ class AddPanel(QWidget):
             except ResolveError as error:
                 errors.append(f"{text}：{error}")
                 continue
-            key = (link.domain, link.service, link.user_id, link.post_id)
+            key = (link.domain, link.service, link.user_id, link.post_id, link.list_url)
             if key not in seen:
                 seen.add(key)
                 links.append(link)
@@ -290,7 +291,8 @@ class AddPanel(QWidget):
                 continue
             self._entries[key] = entry
             item = _PostItem([entry.post_id, entry.published, entry.title,
-                              str(entry.file_count), entry.artist])
+                              "" if entry.file_count is None else str(entry.file_count),
+                              entry.artist])
             item.setData(0, Qt.UserRole, key)
             item.setToolTip(2, entry.title)
             if not entry.complete:
@@ -298,7 +300,8 @@ class AddPanel(QWidget):
                     item.setForeground(col, Qt.gray)
                     item.setToolTip(col, "网站没有永久保存这个帖子的全部原文件：会先试临时原图链接，没有则下载预览图")
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(0, Qt.Checked if entry.file_count else Qt.Unchecked)
+            item.setCheckState(0, Qt.Checked if entry.preselect and entry.file_count != 0
+                               else Qt.Unchecked)
             self.tree.addTopLevelItem(item)
             self._filter_item(item)
         self.tree.blockSignals(False)
@@ -316,11 +319,11 @@ class AddPanel(QWidget):
             return
         self.list_busy.hide()
         total = len(self._entries)
-        files = sum(e.file_count for e in self._entries.values())
+        files = self._files_text(self._entries.values())
         if cancelled:
             self.list_status.setText(f"已停止读取。已列出 {total} 个帖子。")
         elif total:
-            self.list_status.setText(f"共 {total} 个帖子，约 {files} 个文件。勾选后加入下载队列。")
+            self.list_status.setText(f"共 {total} 个帖子，{files}。勾选后加入下载队列。")
         else:
             self.list_status.setText("没有读取到帖子，请检查链接后返回重试。")
 
@@ -357,6 +360,13 @@ class AddPanel(QWidget):
         self.tree.blockSignals(False)
         self._update_add_button()
 
+    @staticmethod
+    def _files_text(entries) -> str:
+        counts = [e.file_count for e in entries]
+        if None in counts:
+            return "文件数加入时确定"
+        return f"约 {sum(counts)} 个文件"
+
     def _filter_item(self, item: QTreeWidgetItem) -> None:
         text = self.filter_edit.text().strip().lower()
         hidden = bool(text) and text not in item.text(2).lower() and text not in item.text(0)
@@ -380,8 +390,8 @@ class AddPanel(QWidget):
 
     def _update_add_button(self) -> None:
         entries = self._checked_entries()
-        files = sum(e.file_count for e in entries)
-        self.add_button.setText(f"加入下载队列（{len(entries)} 帖 / 约 {files} 个文件）")
+        files = self._files_text(entries)
+        self.add_button.setText(f"加入下载队列（{len(entries)} 帖 / {files}）")
         self.add_button.setEnabled(bool(entries))
 
     # ============================================================== add

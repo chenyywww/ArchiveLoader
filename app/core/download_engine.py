@@ -25,9 +25,10 @@ from urllib.parse import urlparse, urlunparse
 
 import requests
 
-from .config import Config
+from .config import Config, get_domains
 from .local_index import (
-    IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_page_only, is_thumbnail,
+    IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_hashless, is_page_only,
+    is_thumbnail,
     remove_note_if_unused, sha256_file, url_key,
 )
 from .politeness import MAX_NOT_FOUND, MAX_WORKERS, limiter
@@ -232,8 +233,9 @@ class DownloadEngine:
             session.mount("https://", adapter)
             session.mount("http://", adapter)
             self._local.session = session
-        for cookies in cookie_map.values():
-            session.cookies.update(cookies)
+        for site, cookies in list(cookie_map.items()):  # each site only gets its own
+            for name, value in cookies.items():
+                session.cookies.set(name, value, domain="." + get_domains().get(site, "invalid"))
         return session
 
     def _worker_loop(self) -> None:
@@ -337,15 +339,13 @@ class DownloadEngine:
 
         urls = self._order_by_health(mirror_urls(task.url, config.file_mirrors))
         if task.error_kind != PREVIEW_ONLY and not is_page_only(task.url):
-            return self._fetch(task, urls, final, part, existing_final, config)
+            note = self._fetch(task, urls, final, part, existing_final, config)
+            self._remember_content(task)
+            return note
 
         note = self._from_temporary_link(task, final, part, existing_final, config)
         if note is not None:
-            if is_page_only(task.url):
-                # No hash is published: remember what was received, so the
-                # file is recognised later under any name.
-                index = index_for_file(final)
-                index.remember_page_file(url_key(task.url), final, index.hash_of(final))
+            self._remember_content(task)
             return note
         if is_page_only(task.url):
             if existing_final and not os.path.exists(part):
@@ -359,6 +359,14 @@ class DownloadEngine:
             if existing_final:
                 raise  # something else has this name: leave it alone
             return self._preview_instead(task, config)
+
+    @staticmethod
+    def _remember_content(task: Task) -> None:
+        """No hash is published for the file: remember what was received, so it
+        is recognised later under any name."""
+        if is_hashless(task.url):
+            index = index_for_file(task.path)
+            index.remember_page_file(url_key(task.url), task.path, index.hash_of(task.path))
 
     def _from_temporary_link(self, task: Task, final: str, part: str,
                              existing_final: bool, config: Config) -> Optional[str]:
@@ -515,7 +523,7 @@ class DownloadEngine:
                 if base == "part":
                     return self._finish(task, part, final, offset)
                 size_differs = _parse_total(response, 0) not in (0, offset)
-                if content_hash(task.url) or (is_page_only(task.url) and size_differs):
+                if content_hash(task.url) or (is_hashless(task.url) and size_differs):
                     raise _Corrupt("本地同名文件与服务器文件不一致")
                 return "已存在，校验完整"
             response.raise_for_status()
@@ -529,7 +537,7 @@ class DownloadEngine:
                         return "已存在，校验完整"
                     # Without a hash, a mix of two files could not be noticed:
                     # only .part files are continued then, never a named file.
-                    if (total and total <= offset) or is_page_only(task.url):
+                    if (total and total <= offset) or is_hashless(task.url):
                         raise _Corrupt("本地同名文件与服务器文件不一致")
                     # Probably an unfinished old download: continue it on a
                     # copy, so the original stays untouched if it is not.
@@ -614,10 +622,6 @@ class _Incomplete(Exception):
 
 class _Corrupt(Exception):
     pass
-
-
-def is_relay(url: str) -> bool:
-    return is_page_only(url)  # same address form, with a signature
 
 
 def _is_prefix(short_path: str, long_path: str) -> bool:

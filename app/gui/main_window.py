@@ -396,7 +396,7 @@ class MainWindow(QMainWindow):
         groups: Dict[tuple, List[Task]] = defaultdict(list)
         for task in tasks:
             groups[(task.site, task.service, task.user_id, task.post_id)].append(task)
-        domains = get_domains()
+        domains = {**get_domains(), "booth": "booth.pm"}
         updated = incomplete = errors = 0
         gone: List[int] = []
         for (site, service, user_id, post_id), group in groups.items():

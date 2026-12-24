@@ -1,5 +1,8 @@
 """
-Turn Kemono / Coomer links into posts, and posts into download tasks.
+Turn links into posts, and posts into download tasks.
+
+This module talks to Kemono / Coomer; BOOTH is handled by booth.py. Everything
+from the file list on (naming, recognising files, tasks) is shared.
 
 File naming and folder layout follow the existing CLI exactly
 (<root>/<site>/<name-service-id>/posts/<id>_<title>/<n>-<file name>), so files
@@ -10,16 +13,20 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
 
+from . import booth
 from .config import CACHE_DIR, Config, get_domains
 from .local_index import (  # noqa: F401 (url_key re-exported)
     content_hash, drop_previews, get_index, reconcile, url_key,
+)
+from .model import (  # noqa: F401 (re-exported)
+    Cancelled, LinkInfo, PostEntry, ResolveError,
 )
 from .politeness import REQUEST_INTERVAL, limiter
 from .post_info import save_post_info
@@ -32,41 +39,6 @@ PROFILES_PATH = os.path.join(CACHE_DIR, "profiles.json")
 PAGE_SIZE = 50
 
 
-class ResolveError(Exception):
-    pass
-
-
-class Cancelled(Exception):
-    pass
-
-
-@dataclass
-class LinkInfo:
-    url: str
-    site: str        # "kemono" / "coomer" (folder name)
-    domain: str      # e.g. pawchive.pw
-    service: str
-    user_id: str
-    post_id: str = ""
-
-    @property
-    def is_post(self) -> bool:
-        return bool(self.post_id)
-
-
-@dataclass
-class PostEntry:
-    """One post shown in the selection list."""
-    link: LinkInfo
-    post_id: str
-    title: str
-    published: str
-    file_count: int
-    artist: str = ""
-    raw: Optional[Dict[str, Any]] = field(default=None, repr=False)
-    complete: bool = True
-
-
 def parse_link(url: str) -> LinkInfo:
     url = url.strip()
     if not url:
@@ -77,11 +49,14 @@ def parse_link(url: str) -> LinkInfo:
     domain = parsed.netloc.lower()
     if domain.startswith("www."):
         domain = domain[4:]
+    if booth.is_booth(domain):
+        return booth.parse(url)
     domains = get_domains()
     site = next((key for key, value in domains.items() if value.lower() == domain), None)
     if site is None:
         raise ResolveError(
-            f"不支持的网站：{domain}（当前支持：{', '.join(domains.values())}，可在设置里修改域名）"
+            f"不支持的网站：{domain}（当前支持：{', '.join(domains.values())}、booth.pm，"
+            "前两个可在设置里修改域名）"
         )
     parts = [p for p in parsed.path.split("/") if p]
     # service/user/<id>[/post/<post_id>]
@@ -101,6 +76,8 @@ def build_file_list(post_json: Dict[str, Any], default_server: str) -> List[Dict
     """
     previews = post_json.get("previews", []) or []
     post = post_json.get("post", post_json)
+    if "files" in post:
+        return list(post["files"])  # already in the common form (BOOTH)
     attachments = post.get("attachments", []) or []
     all_data = previews + attachments
     files: List[Dict[str, Any]] = []
@@ -170,6 +147,7 @@ SERVICE_LABELS = {
     "onlyfans": "OnlyFans",
     "fansly": "Fansly",
     "candfans": "CandFans",
+    "booth": "BOOTH",
 }
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -216,6 +194,10 @@ def file_name_for(values: Dict[str, str], template: str, index: int, original: s
     template = template or "{index}-{name}"
     if "{index}" not in template and "{name}" not in template:
         template += "_{index}"  # keep names unique inside a post
+    if re.fullmatch(r"\.\w+", original or ""):
+        # Only the type is known: "{index}-{name}" becomes "1.jpg".
+        stem = _render(template, {**values, "index": str(index), "name": ""}).strip(" -_")
+        return clean_component((stem or str(index)) + original)
     rendered = _render(template, {**values, "index": str(index),
                                   "name": safe_file_name(original)})
     if "{name}" not in template:
@@ -275,6 +257,11 @@ def fully_archived(post_json: Dict[str, Any]) -> bool:
     return is_complete(post_json) and not any(i.get("preview_only") for i in items)
 
 
+def _check(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+
+
 class Resolver:
     """Talks to the site API. One instance can be shared across threads."""
 
@@ -286,6 +273,7 @@ class Resolver:
         self.last_set_aside: List[Tuple[str, str]] = []
         self.last_page_error = ""  # of the last tasks_for_post()
         self.relay = RelayLinks(self.names_of_post)
+        self.booth = booth.Booth()
         self._lock = threading.Lock()
 
     # ----------------------------------------------------------- network
@@ -304,14 +292,10 @@ class Resolver:
             pass
 
     def _get_json(self, url: str, cancel: Optional[threading.Event] = None) -> Any:
-        def check() -> None:
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-
         last: Optional[Exception] = None
         for attempt in range(4):
-            check()
-            limiter.wait(url, check, spaced=True)
+            _check(cancel)
+            limiter.wait(url, lambda: _check(cancel), spaced=True)
             try:
                 response = self._session.get(url, timeout=(15, 60))
                 if limiter.note(response):
@@ -331,7 +315,7 @@ class Resolver:
                 last = error
             end = time.time() + 3 * (2 ** attempt)
             while attempt < 3 and time.time() < end:
-                check()
+                _check(cancel)
                 time.sleep(0.2)
         raise ResolveError(f"请求失败：{url}（{last}）")
 
@@ -348,6 +332,8 @@ class Resolver:
 
     # ----------------------------------------------------------- profile
     def fetch_profile(self, link: LinkInfo, cancel: Optional[threading.Event] = None) -> Dict[str, Any]:
+        if link.site == "booth":
+            return {"name": link.user_id}  # shop names come with the items
         self._warm(link)
         profiles_path = PROFILES_PATH
         profiles: Dict[str, Any] = {}
@@ -375,6 +361,9 @@ class Resolver:
                    on_page: Callable[[List[PostEntry], int], None],
                    cancel: threading.Event) -> None:
         """Page through a profile; on_page(entries, page_number) per page."""
+        if link.site == "booth":
+            self.booth.list_items(link, on_page, lambda: _check(cancel))
+            return
         offset = 0
         page = 1
         while True:
@@ -400,7 +389,7 @@ class Resolver:
             title=post.get("title", "") or "",
             published=(post.get("published") or post.get("added") or "")[:10],
             file_count=count,
-            artist=artist,
+            artist=post.get("artist") or artist,
             raw=item,
             complete=fully_archived(item),
         )
@@ -421,6 +410,10 @@ class Resolver:
         is only used when the site's listing shows the post unchanged, or
         when the site cannot be reached.
         """
+        if link.site == "booth":
+            if listing_item and not refresh:
+                return listing_item
+            return self.booth.detail(post_id, lambda: _check(cancel))
         cache = POST_CACHE / link.user_id / f"{post_id}.json"
         cached: Optional[Dict[str, Any]] = None
         if cache.exists():
@@ -463,10 +456,12 @@ class Resolver:
         link = entry.link
         detail = self.post_detail(link, entry.post_id, cancel, listing_item=entry.raw)
         post = detail.get("post", detail)
+        artist = post.get("artist") or entry.artist
+        link = replace(link, user_id=str(post.get("user") or link.user_id))
         title = post.get("title", "") or entry.title
         published = post.get("published") or post.get("added") or entry.published
-        values = naming_values(entry.post_id, title, published, link.service, entry.artist)
-        posts_dir = artist_folder(config.resolved_download_root(), entry.artist or link.user_id,
+        values = naming_values(entry.post_id, title, published, link.service, artist)
+        posts_dir = artist_folder(config.resolved_download_root(), artist or link.user_id,
                                   link.service, link.user_id)
         files, self.last_page_error = self.files_of(detail, link, entry.post_id, cancel)
         index_of_artist = get_index(posts_dir)
@@ -506,7 +501,7 @@ class Resolver:
                 "site": link.site,
                 "service": link.service,
                 "user_id": link.user_id,
-                "artist": entry.artist,
+                "artist": artist,
                 "post_id": entry.post_id,
                 "post_title": title,
                 "post_url": post_url,
@@ -546,6 +541,8 @@ class Resolver:
 
     @staticmethod
     def post_url(link: LinkInfo, post_id: str) -> str:
+        if link.site == "booth":
+            return booth.item_url(post_id)
         return f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{post_id}"
 
     def files_of(self, detail: Dict[str, Any], link: LinkInfo, post_id: str,
@@ -558,12 +555,8 @@ class Resolver:
         if is_complete(detail):
             return files, ""
 
-        def check() -> None:
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-
         try:
-            on_page = self.relay.page_files(self.post_url(link, post_id), check)
+            on_page = self.relay.page_files(self.post_url(link, post_id), lambda: _check(cancel))
         except requests.RequestException as error:
             return files, f"无法读取帖子网页，可能漏掉压缩包（{error}）"
         hashes = {url_key(f["url"]) for f in files}

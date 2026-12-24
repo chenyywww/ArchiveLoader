@@ -42,6 +42,12 @@ def is_page_only(url: str) -> bool:
     return urlparse(url).path.startswith("/f/")
 
 
+def is_hashless(url: str) -> bool:
+    """True when the site publishes no content hash for this file (Kemono-style
+    /data/ addresses carry one). Its hash is remembered after the download."""
+    return "/data/" not in urlparse(url).path
+
+
 def url_key(url: str) -> str:
     """File name stem of a URL path (the content hash on these sites).
     Previews get their own key: they are a different file than the original.
