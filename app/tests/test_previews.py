@@ -34,7 +34,7 @@ def post(has_full):
 
 class PreviewTests(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch("core.relay.PAGE_INTERVAL", 0)
+        patcher = mock.patch("core.politeness.REQUEST_INTERVAL", 0)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.tmp = tempfile.mkdtemp()

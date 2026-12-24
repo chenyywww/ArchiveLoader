@@ -19,11 +19,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 import requests
 
 from .local_index import is_page_only, url_key
+from .politeness import limiter
 from .session import init_headers
 from .task_store import Task
 
 PAGE_TTL = 600         # reuse one page's links for this long
-PAGE_INTERVAL = 1.0    # at most one page request per second
 EXPIRY_SLACK = 60      # do not start on a link about to expire
 
 _ANCHOR = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.S | re.I)
@@ -88,12 +88,13 @@ class RelayLinks:
         self._lock = threading.Lock()
         self._post_locks: Dict[str, threading.Lock] = {}
         self._pages: Dict[str, tuple] = {}   # post url -> (fetched at, PageLinks)
-        self._next_request = 0.0
 
-    def link_for(self, task: Task, newer_than: float = 0.0) -> Optional[str]:
+    def link_for(self, task: Task, newer_than: float = 0.0,
+                 check: Optional[Callable[[], None]] = None) -> Optional[str]:
         """The link, or None when the page offers none. A page fetched before
         `newer_than` is not reused. Raises RequestException when the page
-        could not be read (which says nothing about the file)."""
+        could not be read (which says nothing about the file). `check` may
+        raise to give up while waiting."""
         if not task.post_url:
             return None
         with self._lock:
@@ -104,22 +105,35 @@ class RelayLinks:
             stale = time.time() - fetched > PAGE_TTL or fetched < newer_than
             expired = page is not None and link is None and self._find(page, task) is not None
             if page is None or stale or expired:
-                self._wait_turn()
-                domain = urlparse(task.post_url).netloc.lower()
-                page = PageLinks(self._fetch_page(task.post_url), domain)
-                self._pages[task.post_url] = (time.time(), page)
+                page = self._load(task.post_url, check)
                 link = self._usable(page, task)
             return link
 
-    def page_files(self, post_url: str) -> List[Dict[str, str]]:
+    def page_files(self, post_url: str, check: Optional[Callable[[], None]] = None
+                   ) -> List[Dict[str, str]]:
         """All files the post page links temporarily (page fetched afresh)."""
         with self._lock:
             post_lock = self._post_locks.setdefault(post_url, threading.Lock())
         with post_lock:
-            self._wait_turn()
-            page = PageLinks(self._fetch_page(post_url), urlparse(post_url).netloc.lower())
-            self._pages[post_url] = (time.time(), page)
-            return page.files
+            return self._load(post_url, check).files
+
+    def _load(self, post_url: str, check: Optional[Callable[[], None]]) -> PageLinks:
+        last: Optional[Exception] = None
+        for attempt in range(3):
+            limiter.wait(post_url, check, spaced=True)
+            try:
+                html = self._fetch_page(post_url)
+            except requests.HTTPError as error:
+                last = error  # after 429 the next wait() lasts as long as asked
+                if error.response is None or error.response.status_code not in (429, 500, 502, 503, 504):
+                    raise
+            except requests.RequestException as error:
+                last = error
+            else:
+                page = PageLinks(html, urlparse(post_url).netloc.lower())
+                self._pages[post_url] = (time.time(), page)
+                return page
+        raise last
 
     def _find(self, page: PageLinks, task: Task) -> Optional[str]:
         key = url_key(task.url)
@@ -133,29 +147,15 @@ class RelayLinks:
         link = self._find(page, task) if page else None
         return link if link and expires_at(link) - EXPIRY_SLACK > time.time() else None
 
-    def _wait_turn(self) -> None:
-        with self._lock:
-            now = time.time()
-            turn = max(now, self._next_request)
-            self._next_request = turn + PAGE_INTERVAL
-        time.sleep(max(0.0, turn - now))
-
     @staticmethod
     def _request_page(url: str) -> str:
-        last: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                response = requests.get(url, headers=init_headers, timeout=(10, 30))
-                if response.status_code in (404, 410):
-                    return ""  # the post itself is gone: no links
-                response.raise_for_status()
-                response.encoding = "utf-8"
-                return response.text
-            except requests.RequestException as error:
-                last = error
-                if attempt < 2:
-                    time.sleep(3 * (attempt + 1))
-        raise last
+        response = requests.get(url, headers=init_headers, timeout=(10, 30))
+        limiter.note(response)
+        if response.status_code in (404, 410):
+            return ""  # the post itself is gone: no links
+        response.raise_for_status()
+        response.encoding = "utf-8"
+        return response.text
 
 
 def names_from_detail(detail: Dict) -> Dict[str, str]:

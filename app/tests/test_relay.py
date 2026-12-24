@@ -47,7 +47,7 @@ class LinkTests(unittest.TestCase):
         self.assertIsNone(links.link_for(self.task("ef" * 32, ".png")))
         self.assertEqual(len(self.fetched), 1)
 
-    @mock.patch("core.relay.PAGE_INTERVAL", 0)
+    @mock.patch("core.politeness.REQUEST_INTERVAL", 0)
     def test_expired_link_is_requested_again(self):
         now = int(time.time())
         links = self.links(page(now + 90), page(now + 9999))
@@ -65,7 +65,7 @@ class FakeRelay:
         self.links = list(links)
         self.calls = 0
 
-    def link_for(self, task, newer_than=0.0):
+    def link_for(self, task, newer_than=0.0, check=None):
         self.calls += 1
         link = self.links.pop(0) if self.links else None
         if isinstance(link, Exception):

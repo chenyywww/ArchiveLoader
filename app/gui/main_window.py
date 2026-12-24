@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from core.config import Config, get_domains, save_config
 from core.download_engine import DownloadEngine
 from core.local_index import is_page_only
+from core.politeness import MAX_WORKERS
 from core.resolver import LinkInfo, Resolver, url_key
 from core.task_store import (
     DONE, DOWNLOADING, FAILED, MISSING, PAUSED, PREVIEW_ONLY, QUEUED, Task, TaskStore,
@@ -181,7 +182,7 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" 同时下载 "))
         self.workers_spin = QSpinBox()
-        self.workers_spin.setRange(1, 16)
+        self.workers_spin.setRange(1, MAX_WORKERS)
         self.workers_spin.setValue(self.config.max_workers)
         self.workers_spin.valueChanged.connect(self._set_workers)
         toolbar.addWidget(self.workers_spin)

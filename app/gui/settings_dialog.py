@@ -15,6 +15,7 @@ from core.config import (
     DEFAULT_DOWNLOAD_DIR, DEFAULT_FILE_TEMPLATE, DEFAULT_FOLDER_TEMPLATE, Config,
     default_file_mirrors,
 )
+from core.politeness import MAX_WORKERS
 from core.resolver import file_name_for, naming_values, post_folder_name
 
 FOLDER_PRESETS = [
@@ -92,7 +93,7 @@ class SettingsDialog(QDialog):
         form.addRow("下载目录", row)
 
         self.workers_spin = QSpinBox()
-        self.workers_spin.setRange(1, 16)
+        self.workers_spin.setRange(1, MAX_WORKERS)
         self.workers_spin.setValue(c.max_workers)
         form.addRow("同时下载文件数", self.workers_spin)
 
@@ -166,7 +167,7 @@ class SettingsDialog(QDialog):
         form.addRow(self.quick_check)
 
         self.delay_spin = QDoubleSpinBox()
-        self.delay_spin.setRange(0, 10)
+        self.delay_spin.setRange(1, 10)
         self.delay_spin.setSingleStep(0.5)
         self.delay_spin.setSuffix(" 秒")
         self.delay_spin.setValue(float(c.api_delay))

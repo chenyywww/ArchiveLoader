@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core import local_index  # noqa: E402
+from core import local_index, politeness  # noqa: E402
 from core.config import Config  # noqa: E402
 from core.download_engine import DownloadEngine, mirror_urls  # noqa: E402
 from core.task_store import (  # noqa: E402
@@ -33,6 +33,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     log = []          # (server_name, path, range header)
     flaky_hits = {}
+    times = []
 
     def log_message(self, *args):
         pass
@@ -41,6 +42,7 @@ class Handler(BaseHTTPRequestHandler):
         name = self.server.name
         rng = self.headers.get("Range")
         Handler.log.append((name, self.path, rng))
+        Handler.times.append((self.path, time.time()))
         path = self.path.split("?")[0]
         body = SLOW if path.endswith("slow.bin") else PAYLOAD
 
@@ -48,6 +50,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._status(404)
         if path.endswith("dead.bin") or "/404/" in path:
             return self._status(404)
+        if path.endswith("busy.bin") and Handler.flaky_hits.setdefault("busy", 0) == 0:
+            Handler.flaky_hits["busy"] = 1
+            self.send_response(429)
+            self.send_header("Retry-After", "2")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if path.endswith("err500.bin"):
             return self._status(500)
 
@@ -114,8 +122,10 @@ class EngineTests(unittest.TestCase):
                              file_mirrors={host: [self.base_a, self.base_b]})
         self.engine = DownloadEngine(self.store, lambda: self.config)
         local_index._registry.clear()
+        politeness.limiter.__init__()  # shared by the whole program
         Handler.log.clear()
         Handler.flaky_hits.clear()
+        Handler.times.clear()
 
     def tearDown(self):
         self.engine.shutdown()

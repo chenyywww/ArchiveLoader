@@ -30,6 +30,7 @@ from .local_index import (
     IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_page_only, is_thumbnail,
     remove_note_if_unused, sha256_file, url_key,
 )
+from .politeness import MAX_NOT_FOUND, MAX_WORKERS, limiter
 from .relay import RelayLinks, preview_url
 from .session import cookie_map, headers as default_headers
 from .task_store import (
@@ -132,13 +133,15 @@ class DownloadEngine:
         self._logs: Deque[str] = deque(maxlen=2000)
         self._local = threading.local()
         self._down_hosts: Dict[str, float] = {}
+        limiter.on_break = lambda site, seconds: self.log(
+            f"{site} 提示请求过于频繁：所有任务暂停 {seconds:.0f} 秒，之后自动继续")
 
     # ------------------------------------------------------------ control
     def start(self) -> None:
         self.set_workers(self.config_provider().max_workers)
 
     def set_workers(self, count: int) -> None:
-        count = max(1, min(int(count), 16))
+        count = max(1, min(int(count), MAX_WORKERS))
         with self._lock:
             self._target_workers = count
             to_spawn = max(0, count - self._worker_count)
@@ -262,6 +265,11 @@ class DownloadEngine:
             down = {h for h, until in self._down_hosts.items() if until > now}
         return sorted(urls, key=lambda u: urlparse(u).netloc.lower() in down)
 
+    def _check_stop(self, task_id: int) -> None:
+        flag = self._flag(task_id)
+        if flag:
+            raise _Stop(flag)
+
     def _sleep(self, task_id: int, seconds: float) -> None:
         end = time.time() + seconds
         while time.time() < end:
@@ -345,8 +353,8 @@ class DownloadEngine:
                 return "已存在；临时链接已过期，无法核对"
             raise _Missing("临时链接已没有或已过期")
         try:
-            # Archived for good since? Two servers are enough to tell.
-            return self._fetch(task, urls[:2], final, part, existing_final, config)
+            # Archived for good since?
+            return self._fetch(task, urls, final, part, existing_final, config)
         except _Missing:
             if existing_final:
                 raise  # something else has this name: leave it alone
@@ -358,7 +366,8 @@ class DownloadEngine:
         raised instead, so the file is retried and not reduced to a preview."""
         asked = 0.0
         for _ in range(2 if self.relay else 0):
-            link = self.relay.link_for(task, newer_than=asked)
+            link = self.relay.link_for(task, newer_than=asked,
+                                       check=lambda: self._check_stop(task.id))
             if link is None:
                 return None
             asked = time.time()
@@ -403,12 +412,19 @@ class DownloadEngine:
         unreachable = 0
 
         use_final = existing_final  # try to continue an existing same-named file
+        asked = remembered = in_trouble = breaks = 0
         for url in urls:
+            if not_found >= MAX_NOT_FOUND or in_trouble >= MAX_NOT_FOUND:
+                break  # enough to tell; don't bother every server
+            asked += 1
+            if limiter.known_not_found(url):
+                not_found += 1
+                remembered += 1
+                continue
             attempt = 0
             while attempt < retries:
-                flag = self._flag(task.id)
-                if flag:
-                    raise _Stop(flag)
+                self._check_stop(task.id)
+                limiter.wait(url, lambda: self._check_stop(task.id))
                 try:
                     return self._attempt(task, url, final, part, use_final, config)
                 except _Stop:
@@ -431,8 +447,13 @@ class DownloadEngine:
                     code = error.response.status_code if error.response is not None else 0
                     if code in (404, 410):
                         not_found += 1
+                        if not is_page_only(url):
+                            limiter.remember_not_found(url)
                         break  # next mirror
                     last_error = error
+                    if error.response is not None and limiter.note(error.response) and breaks < 5:
+                        breaks += 1
+                        continue  # same server again after the break
                     if 400 <= code < 500 and code not in (403, 408, 429):
                         break
                 except (requests.exceptions.RequestException, _Incomplete) as error:
@@ -440,22 +461,25 @@ class DownloadEngine:
                 attempt += 1
                 if attempt < retries:
                     self._sleep(task.id, min(30, 2 * (2 ** (attempt - 1))))
+                else:
+                    in_trouble += 1
 
-        if unreachable == len(urls):
-            raise RuntimeError(f"全部 {len(urls)} 个服务器都连不上，请检查网络或代理")
-        if not_found and not_found < len(urls):
-            # Mixed answers: some servers lack the file, others failed for
-            # another reason (busy, rate limit, unreachable) - worth a retry.
-            _, reason = classify_error(last_error) if last_error else ("", "出错")
-            raise RuntimeError(f"{not_found} 个服务器返回 404，其余 {len(urls) - not_found} 个"
-                               f"服务器暂时出错（{reason}），可稍后重试")
-        if not_found == len(urls):
+        if unreachable == asked:
+            raise RuntimeError(f"全部 {asked} 个服务器都连不上，请检查网络或代理")
+        if not_found == asked or not_found >= MAX_NOT_FOUND:
             if existing_final and not os.path.exists(part):
                 if not expected:
                     task.size = os.path.getsize(final)
                     return "已存在；服务器已删除原文件，无法校验"
                 raise _Missing("服务器无此文件；本地同名文件内容不一致（已保留，未改动）")
-            raise _Missing(f"服务器无此文件（已尝试 {len(urls)} 个服务器，均为 404）")
+            when = "，一小时内刚查过" if remembered == not_found else ""
+            raise _Missing(f"服务器无此文件（{not_found} 个服务器均为 404{when}）")
+        if not_found:
+            # Mixed answers: some servers lack the file, others failed for
+            # another reason (busy, rate limit, unreachable) - worth a retry.
+            _, reason = classify_error(last_error) if last_error else ("", "出错")
+            raise RuntimeError(f"{not_found} 个服务器返回 404，其余 {asked - not_found} 个"
+                               f"服务器暂时出错（{reason}），可稍后重试")
         if isinstance(last_error, _Incomplete):
             raise requests.exceptions.ChunkedEncodingError(str(last_error))
         if isinstance(last_error, _Corrupt):
@@ -495,6 +519,7 @@ class DownloadEngine:
                     raise _Corrupt("本地同名文件与服务器文件不一致")
                 return "已存在，校验完整"
             response.raise_for_status()
+            limiter.note(response)
 
             total = _parse_total(response, offset)
             if response.status_code == 206:
@@ -589,6 +614,10 @@ class _Incomplete(Exception):
 
 class _Corrupt(Exception):
     pass
+
+
+def is_relay(url: str) -> bool:
+    return is_page_only(url)  # same address form, with a signature
 
 
 def _is_prefix(short_path: str, long_path: str) -> bool:

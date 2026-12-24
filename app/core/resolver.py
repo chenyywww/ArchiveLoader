@@ -21,6 +21,7 @@ from .config import CACHE_DIR, Config, get_domains
 from .local_index import (  # noqa: F401 (url_key re-exported)
     content_hash, drop_previews, get_index, reconcile, url_key,
 )
+from .politeness import REQUEST_INTERVAL, limiter
 from .post_info import save_post_info
 from .relay import RelayLinks, names_from_detail, read_json
 from .task_store import PREVIEW_ONLY
@@ -294,6 +295,7 @@ class Resolver:
                 return
             self._warmed.add(link.site)
         try:
+            limiter.wait(f"https://{link.domain}", spaced=True)
             response = requests.get(f"https://{link.domain}", headers=init_headers, timeout=20)
             cookies = response.cookies.get_dict()
             cookie_map[link.site] = cookies
@@ -302,13 +304,20 @@ class Resolver:
             pass
 
     def _get_json(self, url: str, cancel: Optional[threading.Event] = None) -> Any:
-        last: Optional[Exception] = None
-        for attempt in range(4):
+        def check() -> None:
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
+
+        last: Optional[Exception] = None
+        for attempt in range(4):
+            check()
+            limiter.wait(url, check, spaced=True)
             try:
                 response = self._session.get(url, timeout=(15, 60))
-                if response.status_code in (403, 429) or response.status_code >= 500:
+                if limiter.note(response):
+                    last = requests.HTTPError("网站提示请求过于频繁", response=response)
+                    continue  # the next wait() lasts as long as the site asked
+                if response.status_code == 403 or response.status_code >= 500:
                     raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
                 response.raise_for_status()
                 response.encoding = "utf-8"
@@ -320,10 +329,9 @@ class Resolver:
                 last = error
             except (requests.RequestException, ValueError) as error:
                 last = error
-            wait = 3 * (2 ** attempt)
-            for _ in range(wait * 5):
-                if cancel is not None and cancel.is_set():
-                    raise Cancelled()
+            end = time.time() + 3 * (2 ** attempt)
+            while attempt < 3 and time.time() < end:
+                check()
                 time.sleep(0.2)
         raise ResolveError(f"请求失败：{url}（{last}）")
 
@@ -431,7 +439,7 @@ class Resolver:
         else:
             try:
                 self._warm(link)
-                time.sleep(max(0.0, float(config.api_delay)))
+                time.sleep(max(0.0, float(config.api_delay) - REQUEST_INTERVAL))
                 data = self._get_json(f"{self.api_base(link)}/post/{post_id}", cancel)
             except ResolveError:
                 if cached:
@@ -460,7 +468,7 @@ class Resolver:
         values = naming_values(entry.post_id, title, published, link.service, entry.artist)
         posts_dir = artist_folder(config.resolved_download_root(), entry.artist or link.user_id,
                                   link.service, link.user_id)
-        files, self.last_page_error = self.files_of(detail, link, entry.post_id)
+        files, self.last_page_error = self.files_of(detail, link, entry.post_id, cancel)
         index_of_artist = get_index(posts_dir)
         digests = [content_hash(f["url"]) or index_of_artist.hash_of_page_file(url_key(f["url"]))
                    for f in files]
@@ -531,7 +539,7 @@ class Resolver:
                       ) -> List[Dict[str, Any]]:
         """Fresh file list of a post straight from the site (cache refreshed)."""
         detail = self.post_detail(link, post_id, cancel, refresh=True)
-        files, page_error = self.files_of(detail, link, post_id)
+        files, page_error = self.files_of(detail, link, post_id, cancel)
         if page_error:
             raise ResolveError(page_error)
         return files
@@ -540,7 +548,8 @@ class Resolver:
     def post_url(link: LinkInfo, post_id: str) -> str:
         return f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{post_id}"
 
-    def files_of(self, detail: Dict[str, Any], link: LinkInfo, post_id: str
+    def files_of(self, detail: Dict[str, Any], link: LinkInfo, post_id: str,
+                 cancel: Optional[threading.Event] = None
                  ) -> Tuple[List[Dict[str, Any]], str]:
         """The API's file list, plus files only the post page shows: archives of
         posts the site has not fully archived. Also an error message when the
@@ -548,8 +557,13 @@ class Resolver:
         files = build_file_list(detail, self.default_file_server(link))
         if is_complete(detail):
             return files, ""
+
+        def check() -> None:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+
         try:
-            on_page = self.relay.page_files(self.post_url(link, post_id))
+            on_page = self.relay.page_files(self.post_url(link, post_id), check)
         except requests.RequestException as error:
             return files, f"无法读取帖子网页，可能漏掉压缩包（{error}）"
         hashes = {url_key(f["url"]) for f in files}

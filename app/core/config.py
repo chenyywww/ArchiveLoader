@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field, fields
 from typing import Dict, List
 
+from .politeness import MAX_WORKERS
+
 PROGRAM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # app\
 PROJECT_ROOT = os.path.dirname(PROGRAM_DIR)
 DATA_DIR = os.path.join(PROJECT_ROOT, "data")
@@ -48,8 +50,8 @@ class Config:
     verify_existing: bool = True
     # Use the post listing directly when it already carries full post data.
     quick_resolve: bool = True
-    # Seconds between post-detail API requests.
-    api_delay: float = 0.5
+    # Seconds between post-detail API requests (never below politeness.REQUEST_INTERVAL).
+    api_delay: float = 1.0
     # Restart unfinished downloads when the app starts.
     auto_resume: bool = False
     process_from_oldest: bool = False
@@ -67,6 +69,7 @@ class Config:
         for f in fields(cls):
             if f.name in data:
                 setattr(config, f.name, data[f.name])
+        config.max_workers = max(1, min(int(config.max_workers), MAX_WORKERS))
         config.domains = {**DEFAULT_DOMAINS, **(config.domains or {})}
         return config
 
