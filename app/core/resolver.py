@@ -19,9 +19,10 @@ import requests
 
 from .config import CACHE_DIR, Config, get_domains
 from .local_index import (  # noqa: F401 (url_key re-exported)
-    IMAGE_EXTS, content_hash, get_index, reconcile, remove_previews, url_key,
+    content_hash, drop_previews, get_index, reconcile, url_key,
 )
 from .post_info import save_post_info
+from .relay import names_from_detail, read_json
 from .task_store import PREVIEW_ONLY
 from .session import cookie_map, headers, init_headers
 
@@ -90,26 +91,33 @@ def parse_link(url: str) -> LinkInfo:
     raise ResolveError("无法识别的链接格式，应为 .../服务/user/作者ID 或 .../服务/user/作者ID/post/帖子ID")
 
 
-def build_file_list(post_json: Dict[str, Any], default_server: str) -> List[Dict[str, str]]:
-    """Main file (only when its server is known) + attachments, as the site lists them.
-    Same rules as the original downloader, so older downloads keep their numbering."""
+def build_file_list(post_json: Dict[str, Any], default_server: str) -> List[Dict[str, Any]]:
+    """Every file of a post: attachments in the site's order plus the main file.
+
+    The main file comes first when the previews name its server, as the
+    original downloader numbered it; that tool skipped it otherwise, so then
+    it goes last and earlier downloads keep their numbers.
+    """
     previews = post_json.get("previews", []) or []
     post = post_json.get("post", post_json)
     attachments = post.get("attachments", []) or []
     all_data = previews + attachments
-    files: List[Dict[str, str]] = []
+    files: List[Dict[str, Any]] = []
 
     def server_for(path: str) -> Optional[str]:
         match = next((item for item in all_data
                       if item.get("path") == path and "server" in item), None)
         return match.get("server").rstrip("/") if match and match.get("server") else None
 
+    partial = not is_complete(post_json)
+
     main = post.get("file") or {}
     if main.get("path"):
         server = server_for(main["path"])
         if server:
             files.append({"name": main.get("name", "unknown"),
-                          "url": f"{server}/data{main['path']}"})
+                          "url": f"{server}/data{main['path']}",
+                          "preview_only": partial or bool(main.get("preview_only"))})
 
     for attachment in attachments:
         if not attachment.get("path"):
@@ -117,7 +125,13 @@ def build_file_list(post_json: Dict[str, Any], default_server: str) -> List[Dict
         server = server_for(attachment["path"]) or default_server
         url = f"{server}/data{attachment['path']}"
         if url not in [f["url"] for f in files]:
-            files.append({"name": attachment.get("name", "unknown"), "url": url})
+            files.append({"name": attachment.get("name", "unknown"), "url": url,
+                          "preview_only": partial or bool(attachment.get("preview_only"))})
+
+    if main.get("path") and url_key(main["path"]) not in {url_key(f["url"]) for f in files}:
+        server = (main.get("server") or default_server).rstrip("/")
+        files.append({"name": main.get("name", "unknown"), "url": f"{server}/data{main['path']}",
+                      "preview_only": partial or bool(main.get("preview_only"))})
     return files
 
 
@@ -248,14 +262,16 @@ def _version(item: Dict[str, Any]) -> tuple:
             len(post.get("attachments") or []))
 
 
-def _is_image(name: str, url: str) -> bool:
-    ext = os.path.splitext(name or "")[1].lower() or os.path.splitext(urlparse(url).path)[1].lower()
-    return ext in IMAGE_EXTS
-
-
 def is_complete(post_json: Dict[str, Any]) -> bool:
     """False when the site says it has only previews of this post so far."""
     return post_json.get("post", post_json).get("has_full", True) is not False
+
+
+def fully_archived(post_json: Dict[str, Any]) -> bool:
+    """True when the site keeps a permanent copy of every file of the post."""
+    post = post_json.get("post", post_json)
+    items = [post.get("file") or {}, *(post.get("attachments") or [])]
+    return is_complete(post_json) and not any(i.get("preview_only") for i in items)
 
 
 class Resolver:
@@ -267,7 +283,6 @@ class Resolver:
         self._session.headers.update(headers)
         self._warmed: set = set()
         self.last_set_aside: List[Tuple[str, str]] = []
-        self.last_previews_removed = 0
         self._lock = threading.Lock()
 
     # ----------------------------------------------------------- network
@@ -377,7 +392,7 @@ class Resolver:
             file_count=count,
             artist=artist,
             raw=item,
-            complete=is_complete(item),
+            complete=fully_archived(item),
         )
 
     def single_post(self, link: LinkInfo, artist: str,
@@ -408,7 +423,7 @@ class Resolver:
         if not refresh and listing_item and _is_full(listing_item) and (
                 config.quick_resolve or "post" in listing_item):
             data = listing_item  # fresh from the site, nothing more to fetch
-        elif (not refresh and cached and listing_item and is_complete(cached)
+        elif (not refresh and cached and listing_item and fully_archived(cached)
               and _version(cached) == _version(listing_item)):
             return cached  # listing says unchanged since it was cached
         else:
@@ -464,11 +479,10 @@ class Resolver:
         )
         folder = state.folder
         renames = state.renames
-        complete = is_complete(detail)
-        if complete:
-            self.last_previews_removed = remove_previews(folder)  # originals arrived
-        else:
-            self.last_previews_removed = 0
+        if fully_archived(detail):
+            # Previews under a planned name are replaced when their original
+            # is downloaded; others (renumbered since) are no longer needed.
+            drop_previews(folder, keep=[os.path.join(folder, n) for n in names])
         self.last_set_aside = state.set_aside
 
         post_url = f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{entry.post_id}"
@@ -489,14 +503,9 @@ class Resolver:
                 "path": path,
             }
             digest = content_hash(item["url"])
-            if not complete and not (digest and digest in state.present):
-                if _is_image(item["name"], item["url"]):
-                    # No original on the site: take its preview instead.
-                    task.update(url=self.preview_url(link, item["url"]),
-                                error="网站未提供原图，下载预览图")
-                else:
-                    task.update(error_kind=PREVIEW_ONLY,
-                                error="网站目前只收录了这个帖子的预览，原文件可能下载不到")
+            if item["preview_only"] and not (digest and digest in state.present):
+                # The engine tries the temporary link, then the preview.
+                task.update(error_kind=PREVIEW_ONLY, error="网站没有永久原文件，先试临时链接")
             if digest and digest in state.present:
                 size = os.path.getsize(path)
                 task.update(status="done", size=size, downloaded=size,
@@ -509,16 +518,13 @@ class Resolver:
                 pass
         return tasks, folder, renames
 
-    @staticmethod
-    def preview_url(link: LinkInfo, file_url: str) -> str:
-        """The site's preview of a file: https://img.<site>/thumbnail/data/..."""
-        path = urlparse(file_url).path
-        data_path = path[path.index("/data/"):] if "/data/" in path else path
-        return f"https://img.{link.domain}/thumbnail{data_path}"
+    def names_of_post(self, task) -> Dict[str, str]:
+        """{content hash: file name on the site} of the task's post."""
+        return names_from_detail(read_json(POST_CACHE / task.user_id / f"{task.post_id}.json"))
 
     def current_files(self, link: LinkInfo, post_id: str,
                       cancel: Optional[threading.Event] = None
-                      ) -> Tuple[List[Dict[str, str]], bool]:
+                      ) -> List[Dict[str, Any]]:
         """Fresh file list of a post straight from the site (cache refreshed)."""
         detail = self.post_detail(link, post_id, cancel, refresh=True)
-        return build_file_list(detail, self.default_file_server(link)), is_complete(detail)
+        return build_file_list(detail, self.default_file_server(link))

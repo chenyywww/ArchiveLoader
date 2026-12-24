@@ -11,7 +11,8 @@ sys.path.insert(0, ROOT)
 
 from core import local_index  # noqa: E402
 from core.config import Config  # noqa: E402
-from core.local_index import PREVIEW_NOTE, index_for_file, url_key  # noqa: E402
+from core.local_index import index_for_file  # noqa: E402
+from core.relay import preview_url  # noqa: E402
 from core.resolver import LinkInfo, PostEntry, Resolver  # noqa: E402
 from core.task_store import DONE, PREVIEW_ONLY, QUEUED, TaskStore  # noqa: E402
 
@@ -47,27 +48,33 @@ class PreviewTests(unittest.TestCase):
         tasks, folder, _ = self.resolver.tasks_for_post(entry)
         return {os.path.splitext(t["name"])[1]: t for t in tasks}, folder
 
-    def test_missing_originals_use_previews(self):
+    def test_missing_originals_are_left_to_the_engine(self):
         tasks, _ = self.tasks(has_full=False)
-        image, archive = tasks[".jpeg"], tasks[".zip"]
-        self.assertEqual(image["url"], f"https://img.pawchive.pw/thumbnail/data/1{H1[:2]}/{H1[2:4]}/{H1}.jpg")
-        self.assertIn("预览", image["error"])
-        self.assertEqual(archive.get("error_kind"), PREVIEW_ONLY)  # no preview for a zip
-        self.assertNotEqual(url_key(image["url"]), H1)  # a different file than the original
+        for task in tasks.values():  # original address kept: its hash identifies the file
+            self.assertEqual(task["error_kind"], PREVIEW_ONLY)
+            self.assertIn("n1.pawchive.pw/data/", task["url"])
 
-    def test_originals_arriving_replace_previews(self):
+    def test_single_preview_only_file_in_a_complete_post(self):
+        data = post(True)
+        data["attachments"][0]["preview_only"] = True
+        self.resolver.post_detail = lambda *a, **k: data
+        entry = PostEntry(self.link, "100", "标题", "2026-09-05", 2, "artist", data)
+        tasks, _, _ = self.resolver.tasks_for_post(entry)
+        self.assertEqual([t.get("error_kind", "") for t in tasks], [PREVIEW_ONLY, ""])
+
+    def test_preview_stays_until_its_original_is_downloaded(self):
         tasks, folder = self.tasks(has_full=False)
         preview_path = tasks[".jpeg"]["path"]
+        orphan = os.path.join(folder, "9-renumbered.jpeg")
         os.makedirs(folder)
-        with open(preview_path, "wb") as fh:
-            fh.write(b"small preview")
-        index_for_file(preview_path).mark_preview(preview_path)
-        with open(os.path.join(folder, PREVIEW_NOTE), "w", encoding="utf-8") as fh:
-            fh.write("note")
+        for path in (preview_path, orphan):
+            with open(path, "wb") as fh:
+                fh.write(b"small preview")
+            index_for_file(path).mark_preview(path)
         tasks, folder = self.tasks(has_full=True)
-        self.assertEqual(tasks[".jpeg"]["url"], f"https://n1.pawchive.pw/data/1{H1[:2]}/{H1[2:4]}/{H1}.jpg")
-        self.assertFalse(os.path.exists(preview_path))
-        self.assertFalse(os.path.exists(os.path.join(folder, PREVIEW_NOTE)))
+        self.assertNotIn("error_kind", tasks[".jpeg"])
+        self.assertTrue(os.path.exists(preview_path))
+        self.assertFalse(os.path.exists(orphan))
 
     def test_original_already_on_disk_is_not_replaced_by_preview(self):
         tasks, folder = self.tasks(has_full=True)
@@ -88,13 +95,15 @@ class PreviewTests(unittest.TestCase):
         self.config.folder_template = "{id} {title}"
         tasks, new_folder = self.tasks(has_full=True)  # renamed and completed at once
         self.assertNotEqual(folder, new_folder)
-        self.assertFalse(os.path.exists(os.path.join(new_folder, os.path.basename(path))))
+        moved = os.path.join(new_folder, os.path.basename(path))
+        self.assertTrue(index_for_file(moved).is_preview(moved))
 
     def test_store_swaps_preview_and_original_rows(self):
         store = TaskStore(os.path.join(self.tmp, "t.db"))
         try:
             tasks, _ = self.tasks(has_full=False)
-            preview = dict(tasks[".jpeg"], status=DONE)
+            url = preview_url("pawchive.pw", tasks[".jpeg"]["url"])
+            preview = dict(tasks[".jpeg"], status=DONE, url=url)
             ids, _ = store.add_tasks([preview])
             tasks, _ = self.tasks(has_full=True)
             new, existing = store.add_tasks([tasks[".jpeg"]])

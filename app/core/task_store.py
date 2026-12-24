@@ -21,8 +21,8 @@ DONE = "done"
 FAILED = "failed"
 MISSING = "missing"  # every server answered 404/410: retrying will not help
 
-# error_kind of files in posts the site has only partly archived (previews);
-# kept across retries so a later 404 can be explained.
+# error_kind of files the site keeps no permanent copy of: they are fetched
+# through a temporary link, or as a preview image. Kept across retries.
 PREVIEW_ONLY = "preview_only"
 
 ALL_STATUSES = (QUEUED, DOWNLOADING, PAUSED, DONE, FAILED, MISSING)
@@ -198,6 +198,13 @@ class TaskStore:
         elif task.status == DONE and row["status"] != DONE:
             updates.update(status=DONE, size=task.size, downloaded=task.size,
                            error=task.error, error_kind="")
+        elif (task.error_kind == PREVIEW_ONLY and task.status == QUEUED
+              and row["status"] in (QUEUED, PAUSED, FAILED, MISSING)):
+            # now known to need a temporary link; "not on the server" rows get
+            # another try that way
+            updates.update(error_kind=PREVIEW_ONLY)
+            if row["status"] == MISSING:
+                updates.update(status=QUEUED, error=task.error, attempts=0)
         if task.url != row["url"] and row["status"] != DOWNLOADING:
             updates["url"] = task.url
         if updates:
@@ -257,10 +264,12 @@ class TaskStore:
 
     # ---------------------------------------------------------------- write
     def claim_next(self) -> Optional[Task]:
-        """Atomically take the oldest queued task and mark it downloading."""
+        """Atomically take the next queued task and mark it downloading."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM tasks WHERE status = ? ORDER BY id LIMIT 1", (QUEUED,)
+                # links to files without a permanent copy expire: those first
+                "SELECT * FROM tasks WHERE status = ? "
+                "ORDER BY (error_kind = ?) DESC, id LIMIT 1", (QUEUED, PREVIEW_ONLY)
             ).fetchone()
             if not row:
                 return None

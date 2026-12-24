@@ -296,7 +296,7 @@ class AddPanel(QWidget):
             if not entry.complete:
                 for col in range(5):
                     item.setForeground(col, Qt.gray)
-                    item.setToolTip(col, "网站目前只收录了这个帖子的预览，原图可能下载不到")
+                    item.setToolTip(col, "网站没有永久保存这个帖子的全部原文件：会先试临时原图链接，没有则下载预览图")
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(0, Qt.Checked if entry.file_count else Qt.Unchecked)
             self.tree.addTopLevelItem(item)
@@ -431,9 +431,6 @@ class AddPanel(QWidget):
                 s.add_progress.emit(done, total, entry.title or entry.post_id)
                 try:
                     tasks, _folder, renames = self.resolver.tasks_for_post(entry, cancel)
-                    if self.resolver.last_previews_removed:
-                        s.log.emit(f"{entry.title}：网站已补全原图，删除了 "
-                                   f"{self.resolver.last_previews_removed} 张旧预览图，改下原图")
                     for old, aside in self.resolver.last_set_aside:
                         s.log.emit(f"同名的其他文件已改名保留：{os.path.basename(aside)}")
                     if tasks or renames:
@@ -454,7 +451,7 @@ class AddPanel(QWidget):
                     self._add_thread = None
                 break
         if incomplete:
-            s.log.emit(f"注意：{incomplete} 个帖子网站没提供原图，图片改为下载预览图"
+            s.log.emit(f"注意：{incomplete} 个帖子有文件网站没保存原图：先试临时原图链接，没有则下载预览图"
                        "（文件夹里附有说明 txt；以后网站补全后重新添加即可换成原图）")
         s.add_finished.emit(ok, failed, cancelled)
 

@@ -60,24 +60,34 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def remove_previews(folder: str) -> int:
-    """The site now has the originals: drop the previews and the note."""
-    removed = 0
+def drop_previews(folder: str, keep: Sequence[str] = ()) -> int:
+    """Delete this program's previews in the folder except those in `keep`,
+    and the note once no preview is left."""
     if not os.path.isdir(folder):
         return 0
     index = index_for_file(os.path.join(folder, "x"))
+    kept = {os.path.normcase(os.path.abspath(p)) for p in keep}
+    removed = 0
     for path in index.previews_in(folder):
+        if os.path.normcase(os.path.abspath(path)) in kept:
+            continue
         try:
             os.remove(path)
             removed += 1
         except OSError:
             pass
-    try:
-        os.remove(os.path.join(folder, PREVIEW_NOTE))
-    except OSError:
-        pass
-    index.save()
+    remove_note_if_unused(folder)
     return removed
+
+
+def remove_note_if_unused(folder: str) -> None:
+    index = index_for_file(os.path.join(folder, "x"))
+    index.save()
+    if not index.previews_in(folder):
+        try:
+            os.remove(os.path.join(folder, PREVIEW_NOTE))
+        except OSError:
+            pass
 
 
 def _is_candidate_file(path: str) -> bool:
@@ -163,6 +173,16 @@ class PostsIndex:
             if rel not in self._data["previews"]:
                 self._data["previews"].append(rel)
             self.save()
+
+    def unmark_preview(self, path: str) -> None:
+        with self._lock:
+            rel = os.path.normcase(self._rel(path))
+            self._data["previews"] = [r for r in self._data["previews"]
+                                      if os.path.normcase(r) != rel]
+
+    def is_preview(self, path: str) -> bool:
+        return os.path.normcase(os.path.abspath(path)) in {
+            os.path.normcase(os.path.abspath(p)) for p in self.previews_in(os.path.dirname(path))}
 
     def previews_in(self, folder: str) -> List[str]:
         """Preview images this program saved in the folder."""
@@ -341,6 +361,9 @@ def reconcile(posts_dir: str, post_id: str, desired_name: str,
         for temp, source, target, digest in staged:
             try:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
+                if os.path.exists(target) and index.is_preview(target):
+                    os.remove(target)  # our preview; the original takes its place
+                    index.unmark_preview(target)
                 if os.path.exists(target):
                     aside = _unique(target, "old")
                     os.replace(target, aside)

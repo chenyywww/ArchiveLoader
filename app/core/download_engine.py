@@ -6,12 +6,15 @@ Background download engine.
 * 404/410 moves on to the next mirror server; when every server says 404 the
   task becomes MISSING (retrying would not help). Other errors are retried
   with back-off, then the task becomes FAILED and can be retried by hand.
+* Files the site keeps no permanent copy of (PREVIEW_ONLY) come from a
+  temporary link while the site offers one, else as a preview image.
 * An existing file is verified with a single ranged request instead of being
   downloaded again.
 
 The engine knows nothing about Qt: the GUI polls `poll()` for status changes,
 live progress and log lines.
 """
+import dataclasses
 import os
 import shutil
 import threading
@@ -24,8 +27,10 @@ import requests
 
 from .config import Config
 from .local_index import (
-    PREVIEW_NOTE, content_hash, index_for_file, is_thumbnail, sha256_file,
+    IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_thumbnail,
+    remove_note_if_unused, sha256_file, url_key,
 )
+from .relay import RelayLinks, preview_url
 from .session import cookie_map, headers as default_headers
 from .task_store import (
     DONE, DOWNLOADING, FAILED, MISSING, PAUSED, PREVIEW_ONLY, QUEUED, Task, TaskStore,
@@ -33,6 +38,7 @@ from .task_store import (
 
 CHUNK = 64 * 1024
 PROGRESS_INTERVAL = 0.25
+PREVIEW_DONE = "预览图（网站未提供原图）"
 HOST_DOWN_SECONDS = 300  # skip a host that refused/timed out a connection
 
 
@@ -110,9 +116,11 @@ def classify_error(error: BaseException) -> Tuple[str, str]:
 
 
 class DownloadEngine:
-    def __init__(self, store: TaskStore, config_provider: Callable[[], Config]):
+    def __init__(self, store: TaskStore, config_provider: Callable[[], Config],
+                 relay: Optional[RelayLinks] = None):
         self.store = store
         self.config_provider = config_provider
+        self.relay = relay
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._shutdown = False
@@ -276,11 +284,12 @@ class DownloadEngine:
                 self.store.update(task.id, status=QUEUED)
             elif stop.reason == "remove_partial":
                 _silent_remove(task.path + ".part")
+                _silent_remove(task.path + ".preview.part")
         except _Missing as missing:
             if task.error_kind == PREVIEW_ONLY:
                 self.store.update(task.id, status=MISSING, error_kind=PREVIEW_ONLY,
-                                  error="网站尚未收录原图（仅有预览）；之后可右键“重新获取下载地址并重试”")
-                self.log(f"网站尚未收录原图：{task.name}（{task.post_title}）")
+                                  error="网站没有保存原文件，临时链接也没有或已过期")
+                self.log(f"网站没有保存原文件：{task.name}（{task.post_title}）")
             else:
                 self.store.update(task.id, status=MISSING, error=str(missing),
                                   error_kind="http_404")
@@ -305,6 +314,8 @@ class DownloadEngine:
 
         expected = content_hash(task.url)
         existing_final = os.path.exists(final) and os.path.getsize(final) > 0
+        if existing_final and expected and index_for_file(final).is_preview(final):
+            existing_final = False  # our own preview, not (part of) the original
         if existing_final and not os.path.exists(part):
             if not config.verify_existing:
                 task.size = os.path.getsize(final)
@@ -317,10 +328,65 @@ class DownloadEngine:
                     return "本地已有，内容一致"
 
         urls = self._order_by_health(mirror_urls(task.url, config.file_mirrors))
-        if task.error_kind == PREVIEW_ONLY:
-            # The site has only previews of this post: every server would
-            # answer 404, so don't spend time (and requests) on all of them.
-            urls = urls[:2]
+        if task.error_kind != PREVIEW_ONLY:
+            return self._fetch(task, urls, final, part, existing_final, config)
+
+        note = self._from_temporary_link(task, final, part, existing_final, config)
+        if note is not None:
+            return note
+        try:
+            # Archived for good since? Two servers are enough to tell.
+            return self._fetch(task, urls[:2], final, part, existing_final, config)
+        except _Missing:
+            if existing_final:
+                raise  # something else has this name: leave it alone
+            return self._preview_instead(task, config)
+
+    def _from_temporary_link(self, task: Task, final: str, part: str,
+                             existing_final: bool, config: Config) -> Optional[str]:
+        """None when the site offers no (working) link. Network trouble is
+        raised instead, so the file is retried and not reduced to a preview."""
+        asked = 0.0
+        for _ in range(2 if self.relay else 0):
+            link = self.relay.link_for(task, newer_than=asked)
+            if link is None:
+                return None
+            asked = time.time()
+            try:
+                return self._fetch(task, [link], final, part, existing_final, config) \
+                    or "原文件（网站临时链接）"
+            except _Missing:
+                continue  # expired early: ask the page for a new one
+            except requests.exceptions.HTTPError as error:
+                if error.response is None or error.response.status_code not in (400, 401, 403):
+                    raise
+        return None
+
+    def _preview_instead(self, task: Task, config: Config) -> str:
+        if os.path.splitext(urlparse(task.url).path)[1].lower() not in IMAGE_EXTS \
+                or not task.post_url:
+            raise _Missing("网站没有保存原文件")
+        url = preview_url(urlparse(task.post_url).netloc, task.url)
+        index = index_for_file(task.path)
+        if os.path.exists(task.path) and index.is_preview(task.path):
+            task.size = os.path.getsize(task.path)
+            note = PREVIEW_DONE
+        else:
+            # own part file: an unfinished original must not be mixed into it
+            part = task.path + ".preview.part"
+            _silent_remove(part)
+            preview = dataclasses.replace(task, url=url, error_kind="")
+            note = self._fetch(preview, [url], task.path, part, False, config)
+            task.size = preview.size
+        # The row now stands for the preview: adding the post again looks for
+        # the original again.
+        self.store.update(task.id, url=url, content_key=url_key(url))
+        return note
+
+    def _fetch(self, task: Task, urls: List[str], final: str, part: str,
+               existing_final: bool, config: Config) -> str:
+        """Try the servers in order, with retries."""
+        expected = content_hash(task.url)
         retries = max(1, int(config.max_retries))
         last_error: Optional[BaseException] = None
         not_found = 0
@@ -474,11 +540,16 @@ class DownloadEngine:
             if digest != expected:
                 _silent_remove(part)  # next attempt starts clean
                 raise _Corrupt("下载的文件与服务器校验值不一致（已删除，重新下载）")
+        replaced_preview = False
         if os.path.exists(final):
             # Something else sits at this name (e.g. an unrelated old file):
             # keep it instead of overwriting.
-            same = expected and index_for_file(final).hash_of(final) == expected
-            if not same and not _is_prefix(final, part):
+            index = index_for_file(final)
+            same = expected and index.hash_of(final) == expected
+            if index.is_preview(final):
+                index.unmark_preview(final)  # the original replaces our preview
+                replaced_preview = True
+            elif not same and not _is_prefix(final, part):
                 stem, ext = os.path.splitext(final)
                 aside, n = f"{stem} (old){ext}", 2
                 while os.path.exists(aside):
@@ -492,7 +563,10 @@ class DownloadEngine:
         if is_thumbnail(task.url):
             index_for_file(final).mark_preview(final)
             _write_preview_note(os.path.dirname(final), task)
-            return "预览图（网站未提供原图）"
+            return PREVIEW_DONE
+        if replaced_preview:
+            _write_preview_note(os.path.dirname(final), task)
+            return "已用原图替换预览图"
         return ""
 
 
@@ -520,21 +594,31 @@ def _is_prefix(short_path: str, long_path: str) -> bool:
         return False
 
 
+_note_lock = threading.Lock()
+
+
 def _write_preview_note(folder: str, task: Task) -> None:
-    note = os.path.join(folder, PREVIEW_NOTE)
-    if os.path.exists(note):
-        return
-    try:
-        with open(note, "w", encoding="utf-8") as fh:
-            fh.write(
-                "网站没提供原图。\n\n"
-                "下载时网站只收录了这个帖子的预览图（尺寸较小），本文件夹里的图片都是预览图。\n"
-                "以后网站补全原图后，在下载器里重新添加这个帖子，会自动换成原图并删除本说明。\n\n"
-                f"帖子：{task.post_title}\n"
-                f"链接：{task.post_url}\n"
-                f"记录时间：{time.strftime('%Y-%m-%d %H:%M')}\n")
-    except OSError:
-        pass
+    """List the folder's previews in the note; remove it when there are none."""
+    with _note_lock:
+        names = [os.path.basename(p) for p in index_for_file(task.path).previews_in(folder)]
+        if not names:
+            remove_note_if_unused(folder)
+            return
+        names.sort(key=lambda n: (int(n.split("-")[0]) if n.split("-")[0].isdigit() else 0, n))
+        text = (
+            "网站没提供原图。\n\n"
+            "下面列出的图片是网站的预览图（尺寸较小），下载时网站上已经没有它们的原图；"
+            "没有列出的文件都是原文件。\n"
+            "以后网站补全原图后，在下载器里重新添加这个帖子，会自动换成原图。\n\n"
+            f"帖子：{task.post_title}\n"
+            f"链接：{task.post_url}\n"
+            f"更新时间：{time.strftime('%Y-%m-%d %H:%M')}\n\n"
+            f"预览图（{len(names)} 张）：\n" + "\n".join(names) + "\n")
+        try:
+            with open(os.path.join(folder, PREVIEW_NOTE), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            pass
 
 
 def _open_creating_dir(path: str, mode: str):

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from core.config import Config, get_domains, save_config
 from core.download_engine import DownloadEngine
-from core.local_index import IMAGE_EXTS, is_thumbnail, remove_previews
+from core.relay import RelayLinks
 from core.resolver import LinkInfo, Resolver, url_key
 from core.task_store import (
     DONE, DOWNLOADING, FAILED, MISSING, PAUSED, PREVIEW_ONLY, QUEUED, Task, TaskStore,
@@ -50,8 +50,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.store = store
-        self.engine = DownloadEngine(store, lambda: self.config)
         self.resolver = Resolver(lambda: self.config)
+        self.engine = DownloadEngine(store, lambda: self.config,
+                                     RelayLinks(self.resolver.names_of_post))
         self._was_busy = False
         self._refreshing = False
         self._bridge = _Bridge()
@@ -403,42 +404,34 @@ class MainWindow(QMainWindow):
                 continue
             link = LinkInfo("", site, domain, service, user_id, post_id)
             try:
-                files, complete = self.resolver.current_files(link, post_id)
+                files = self.resolver.current_files(link, post_id)
             except Exception as error:  # noqa: BLE001
                 errors += 1
                 self._bridge.log.emit(f"获取帖子 {post_id} 失败：{error}")
                 continue
-            if not complete:
-                incomplete += 1
-            by_key = {url_key(f["url"]): f["url"] for f in files}
+            incomplete += any(f["preview_only"] for f in files)
+            by_key = {url_key(f["url"]): f for f in files}
             for task in group:
-                new_url = by_key.get(url_key(task.url).removeprefix("thumb:"))
-                if new_url is None and 0 < task.file_index <= len(files) and len(files) == len(by_key):
+                found = by_key.get(url_key(task.url).removeprefix("thumb:"))
+                if found is None and 0 < task.file_index <= len(files) and len(files) == len(by_key):
                     candidate = files[task.file_index - 1]
                     if candidate["name"] and candidate["name"] in task.name:
-                        new_url = candidate["url"]
-                if new_url is None:
+                        found = candidate
+                if found is None:
                     gone.append(task.id)
                     self.store.update(task.id, status=MISSING, error_kind="gone",
                                       error="网站上的帖子已不再包含此文件")
                     continue
-                image = os.path.splitext(task.name)[1].lower() in IMAGE_EXTS
-                kind = ""
-                if not complete and image:
-                    new_url = self.resolver.preview_url(link, new_url)  # no original: preview
-                elif not complete:
-                    kind = PREVIEW_ONLY
-                elif is_thumbnail(task.url):
-                    remove_previews(os.path.dirname(task.path))  # originals arrived
+                new_url = found["url"]
                 if new_url != task.url:
                     self.store.update(task.id, url=new_url, content_key=url_key(new_url))
                     updated += 1
-                self.store.update(task.id, error_kind=kind)
+                self.store.update(task.id, error_kind=PREVIEW_ONLY if found["preview_only"] else "")
         summary = f"下载地址已更新 {updated} 个"
         if gone:
             summary += f"；{len(gone)} 个文件网站帖子里已经没有了，不再重试"
         if incomplete:
-            summary += f"；{incomplete} 个帖子网站没提供原图，图片改为下载预览图"
+            summary += f"；{incomplete} 个帖子有文件网站没保存原图：先试临时链接，没有则下预览图"
         if errors:
             summary += f"；{errors} 个帖子获取失败"
         gone_set = set(gone)

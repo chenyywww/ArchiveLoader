@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.endswith("gone.bin") and name == "A":
             return self._status(404)
-        if path.endswith("dead.bin"):
+        if path.endswith("dead.bin") or "/404/" in path:
             return self._status(404)
         if path.endswith("err500.bin"):
             return self._status(500)
@@ -191,7 +191,7 @@ class EngineTests(unittest.TestCase):
                                         "error_kind": "preview_only"}])
         self.engine.start()
         task = self.wait(ids[0], {MISSING})
-        self.assertIn("预览", task.error)
+        self.assertIn("网站没有保存", task.error)
         self.engine.queue(ids, [MISSING])  # retry keeps the reason
         self.assertEqual(self.store.get(ids[0]).error_kind, "preview_only")
 
