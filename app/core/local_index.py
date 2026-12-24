@@ -36,9 +36,18 @@ def is_thumbnail(url: str) -> bool:
     return "/thumbnail/" in urlparse(url).path
 
 
+def is_page_only(url: str) -> bool:
+    """A file known only from its temporary link: https://t<N>.<site>/f/<id>/<name>
+    (kept without the signature; it has no permanent address and no hash)."""
+    return urlparse(url).path.startswith("/f/")
+
+
 def url_key(url: str) -> str:
     """File name stem of a URL path (the content hash on these sites).
-    Previews get their own key: they are a different file than the original."""
+    Previews get their own key: they are a different file than the original.
+    Files known only from a temporary link are identified by the site's id."""
+    if is_page_only(url):
+        return "page:" + urlparse(url).path.split("/")[2]
     name = os.path.basename(urlparse(url).path).lower()
     stem = os.path.splitext(name)[0]
     return f"thumb:{stem}" if is_thumbnail(url) else stem
@@ -46,6 +55,8 @@ def url_key(url: str) -> str:
 
 def content_hash(url: str) -> Optional[str]:
     """The SHA-256 a downloaded file must have, if the URL carries one."""
+    if is_page_only(url):
+        return None
     if is_thumbnail(url):
         return None  # a preview is a re-encoded image, its hash is not the original's
     key = url_key(url)
@@ -104,7 +115,8 @@ class PostsIndex:
         self.posts_dir = os.path.abspath(posts_dir)
         self.path = os.path.join(self.posts_dir, INDEX_NAME)
         self._lock = threading.RLock()
-        self._data = {"version": 1, "posts": {}, "hashes": {}, "previews": []}
+        self._data = {"version": 1, "posts": {}, "hashes": {}, "previews": [],
+                      "page_files": {}}
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
@@ -112,6 +124,7 @@ class PostsIndex:
                 self._data["posts"].update(loaded.get("posts", {}))
                 self._data["hashes"].update(loaded.get("hashes", {}))
                 self._data["previews"] = list(loaded.get("previews", []))
+                self._data["page_files"].update(loaded.get("page_files", {}))
                 if loaded.get("owner"):
                     self._data["owner"] = loaded["owner"]
         except (OSError, ValueError):
@@ -166,6 +179,16 @@ class PostsIndex:
         with self._lock:
             self._data["hashes"] = {moved(r): v for r, v in self._data["hashes"].items()}
             self._data["previews"] = [moved(r) for r in self._data["previews"]]
+
+    def hash_of_page_file(self, key: str) -> Optional[str]:
+        """Content hash seen when a file without a known hash was downloaded."""
+        with self._lock:
+            return self._data["page_files"].get(key)
+
+    def remember_page_file(self, key: str, path: str, digest: str) -> None:
+        with self._lock:
+            self._data["page_files"][key] = digest
+            self.remember(path, digest)
 
     def mark_preview(self, path: str) -> None:
         with self._lock:

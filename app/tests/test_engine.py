@@ -55,7 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         if rng:
             start = int(rng.split("=")[1].split("-")[0])
             if start >= len(body):
-                return self._status(416)
+                return self._status(416, f"bytes */{len(body)}")
         chunk = body[start:]
         self.send_response(206 if rng else 200)
         self.send_header("Content-Length", str(len(chunk)))
@@ -78,8 +78,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.wfile.write(chunk)
 
-    def _status(self, code):
+    def _status(self, code, content_range=None):
         self.send_response(code)
+        if content_range:
+            self.send_header("Content-Range", content_range)
         self.send_header("Content-Length", "0")
         self.end_headers()
 

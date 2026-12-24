@@ -22,7 +22,7 @@ from .local_index import (  # noqa: F401 (url_key re-exported)
     content_hash, drop_previews, get_index, reconcile, url_key,
 )
 from .post_info import save_post_info
-from .relay import names_from_detail, read_json
+from .relay import RelayLinks, names_from_detail, read_json
 from .task_store import PREVIEW_ONLY
 from .session import cookie_map, headers, init_headers
 
@@ -283,6 +283,8 @@ class Resolver:
         self._session.headers.update(headers)
         self._warmed: set = set()
         self.last_set_aside: List[Tuple[str, str]] = []
+        self.last_page_error = ""  # of the last tasks_for_post()
+        self.relay = RelayLinks(self.names_of_post)
         self._lock = threading.Lock()
 
     # ----------------------------------------------------------- network
@@ -458,7 +460,10 @@ class Resolver:
         values = naming_values(entry.post_id, title, published, link.service, entry.artist)
         posts_dir = artist_folder(config.resolved_download_root(), entry.artist or link.user_id,
                                   link.service, link.user_id)
-        files = build_file_list(detail, self.default_file_server(link))
+        files, self.last_page_error = self.files_of(detail, link, entry.post_id)
+        index_of_artist = get_index(posts_dir)
+        digests = [content_hash(f["url"]) or index_of_artist.hash_of_page_file(url_key(f["url"]))
+                   for f in files]
 
         names: List[str] = []
         used = set()
@@ -475,7 +480,7 @@ class Resolver:
             posts_dir, entry.post_id,
             post_folder_name(values, config.folder_template),
             legacy_folder_names(entry.post_id, title),
-            [(content_hash(item["url"]), name) for item, name in zip(files, names)],
+            list(zip(digests, names)),
         )
         folder = state.folder
         renames = state.renames
@@ -485,9 +490,9 @@ class Resolver:
             drop_previews(folder, keep=[os.path.join(folder, n) for n in names])
         self.last_set_aside = state.set_aside
 
-        post_url = f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{entry.post_id}"
+        post_url = self.post_url(link, entry.post_id)
         tasks = []
-        for index, (item, file_name) in enumerate(zip(files, names), start=1):
+        for index, (item, file_name, digest) in enumerate(zip(files, names, digests), start=1):
             path = os.path.join(folder, file_name)
             task = {
                 "site": link.site,
@@ -502,7 +507,6 @@ class Resolver:
                 "url": item["url"],
                 "path": path,
             }
-            digest = content_hash(item["url"])
             if item["preview_only"] and not (digest and digest in state.present):
                 # The engine tries the temporary link, then the preview.
                 task.update(error_kind=PREVIEW_ONLY, error="网站没有永久原文件，先试临时链接")
@@ -527,4 +531,29 @@ class Resolver:
                       ) -> List[Dict[str, Any]]:
         """Fresh file list of a post straight from the site (cache refreshed)."""
         detail = self.post_detail(link, post_id, cancel, refresh=True)
-        return build_file_list(detail, self.default_file_server(link))
+        files, page_error = self.files_of(detail, link, post_id)
+        if page_error:
+            raise ResolveError(page_error)
+        return files
+
+    @staticmethod
+    def post_url(link: LinkInfo, post_id: str) -> str:
+        return f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{post_id}"
+
+    def files_of(self, detail: Dict[str, Any], link: LinkInfo, post_id: str
+                 ) -> Tuple[List[Dict[str, Any]], str]:
+        """The API's file list, plus files only the post page shows: archives of
+        posts the site has not fully archived. Also an error message when the
+        page could not be read."""
+        files = build_file_list(detail, self.default_file_server(link))
+        if is_complete(detail):
+            return files, ""
+        try:
+            on_page = self.relay.page_files(self.post_url(link, post_id))
+        except requests.RequestException as error:
+            return files, f"无法读取帖子网页，可能漏掉压缩包（{error}）"
+        hashes = {url_key(f["url"]) for f in files}
+        names = {f["name"] for f in files}
+        files += [{"name": f["name"], "url": f["url"], "preview_only": True}
+                  for f in on_page if f["hash"] not in hashes and f["name"] not in names]
+        return files, ""

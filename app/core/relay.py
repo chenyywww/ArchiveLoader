@@ -4,7 +4,8 @@ Temporary links to files the site keeps no permanent copy of.
 Pawchive marks such files "preview_only": /data/... answers 404 for them. For
 a while after a post was imported, its web page links each one to the full
 file instead: https://t<N>.<site>/f/<id>/<name>?e=<expiry>&s=<signature>.
-The API does not return these links, so they are read from the page. Older
+The API does not return these links, so they are read from the page. Archives
+of posts the site has not fully archived are listed only there. Older
 posts have none; only the site's small preview image is left then.
 """
 import json
@@ -13,11 +14,11 @@ import threading
 import time
 from html import unescape
 from typing import Callable, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
-from .local_index import url_key
+from .local_index import is_page_only, url_key
 from .session import init_headers
 from .task_store import Task
 
@@ -56,6 +57,8 @@ class PageLinks:
     def __init__(self, html: str, domain: str):
         self.by_hash: Dict[str, str] = {}
         self.by_name: Dict[str, Optional[str]] = {}  # None: name used twice
+        self.by_id: Dict[str, str] = {}
+        self.files: List[Dict[str, str]] = []        # url (no signature), name, hash
         for attributes, inner in _ANCHOR.findall(html):
             attrs = {k.lower(): unescape(a or b) for k, a, b in _ATTR.findall(attributes)}
             href = attrs.get("href", "")
@@ -64,7 +67,12 @@ class PageLinks:
             thumb = _THUMB.search(inner)
             if thumb:
                 self.by_hash.setdefault(url_key(thumb.group(1)), href)
-            name = attrs.get("download", "").strip()
+            name = attrs.get("download", "").strip() or \
+                unquote(urlparse(href).path.rsplit("/", 1)[-1])
+            if url_key(href) not in self.by_id:
+                self.by_id[url_key(href)] = href
+                self.files.append({"url": href.split("?", 1)[0], "name": name,
+                                   "hash": url_key(thumb.group(1)) if thumb else ""})
             if name:
                 known = self.by_name.get(name, href)
                 self.by_name[name] = href if known == href else None
@@ -103,8 +111,20 @@ class RelayLinks:
                 link = self._usable(page, task)
             return link
 
+    def page_files(self, post_url: str) -> List[Dict[str, str]]:
+        """All files the post page links temporarily (page fetched afresh)."""
+        with self._lock:
+            post_lock = self._post_locks.setdefault(post_url, threading.Lock())
+        with post_lock:
+            self._wait_turn()
+            page = PageLinks(self._fetch_page(post_url), urlparse(post_url).netloc.lower())
+            self._pages[post_url] = (time.time(), page)
+            return page.files
+
     def _find(self, page: PageLinks, task: Task) -> Optional[str]:
         key = url_key(task.url)
+        if is_page_only(task.url):
+            return page.by_id.get(key)
         if key in page.by_hash:
             return page.by_hash[key]
         return page.by_name.get(self._names_of_post(task).get(key, ""))

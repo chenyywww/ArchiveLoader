@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from core.config import Config, get_domains, save_config
 from core.download_engine import DownloadEngine
-from core.relay import RelayLinks
+from core.local_index import is_page_only
 from core.resolver import LinkInfo, Resolver, url_key
 from core.task_store import (
     DONE, DOWNLOADING, FAILED, MISSING, PAUSED, PREVIEW_ONLY, QUEUED, Task, TaskStore,
@@ -52,7 +52,7 @@ class MainWindow(QMainWindow):
         self.store = store
         self.resolver = Resolver(lambda: self.config)
         self.engine = DownloadEngine(store, lambda: self.config,
-                                     RelayLinks(self.resolver.names_of_post))
+                                     self.resolver.relay)
         self._was_busy = False
         self._refreshing = False
         self._bridge = _Bridge()
@@ -420,7 +420,8 @@ class MainWindow(QMainWindow):
                 if found is None:
                     gone.append(task.id)
                     self.store.update(task.id, status=MISSING, error_kind="gone",
-                                      error="网站上的帖子已不再包含此文件")
+                                      error="临时链接已没有，网站不再提供此文件"
+                                      if is_page_only(task.url) else "网站上的帖子已不再包含此文件")
                     continue
                 new_url = found["url"]
                 if new_url != task.url:

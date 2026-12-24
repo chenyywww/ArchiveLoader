@@ -5,6 +5,9 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -12,7 +15,7 @@ sys.path.insert(0, ROOT)
 from core import local_index  # noqa: E402
 from core.config import Config  # noqa: E402
 from core.local_index import index_for_file  # noqa: E402
-from core.relay import preview_url  # noqa: E402
+from core.relay import RelayLinks, preview_url  # noqa: E402
 from core.resolver import LinkInfo, PostEntry, Resolver  # noqa: E402
 from core.task_store import DONE, PREVIEW_ONLY, QUEUED, TaskStore  # noqa: E402
 
@@ -31,10 +34,15 @@ def post(has_full):
 
 class PreviewTests(unittest.TestCase):
     def setUp(self):
+        patcher = mock.patch("core.relay.PAGE_INTERVAL", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = tempfile.mkdtemp()
         local_index._registry.clear()
         self.config = Config(download_root=self.tmp)
         self.resolver = Resolver(lambda: self.config)
+        self.page = ""  # HTML of the post page
+        self.resolver.relay = RelayLinks(self.resolver.names_of_post, lambda url: self.page)
         self.link = LinkInfo("", "kemono", "pawchive.pw", "fanbox", "1", "100")
 
     def tearDown(self):
@@ -53,6 +61,43 @@ class PreviewTests(unittest.TestCase):
         for task in tasks.values():  # original address kept: its hash identifies the file
             self.assertEqual(task["error_kind"], PREVIEW_ONLY)
             self.assertIn("n1.pawchive.pw/data/", task["url"])
+
+    ARCHIVE = ('<a class="post__attachment-link" href="https://t2.pawchive.pw/f/0123abcd/all%20in.7z'
+               '?e=9999999999&amp;s=x" download="all in.7z">all in.7z</a>')
+
+    def test_archive_shown_only_on_the_page_is_listed_last(self):
+        self.page = self.ARCHIVE + self.ARCHIVE.replace("0123abcd", "ffff").replace("all in.7z", "b.zip")
+        tasks, _ = self.tasks(has_full=False)
+        self.assertEqual(tasks[".7z"]["name"], "3-all_in.7z")
+        self.assertEqual(tasks[".7z"]["url"], "https://t2.pawchive.pw/f/0123abcd/all%20in.7z")
+        self.assertEqual(tasks[".7z"]["error_kind"], PREVIEW_ONLY)
+        self.assertEqual(len(tasks), 3)  # b.zip is already in the API's list
+
+    def test_archive_on_disk_is_recognised_under_a_new_name(self):
+        self.page = self.ARCHIVE
+        tasks, folder = self.tasks(has_full=False)
+        path = tasks[".7z"]["path"]
+        os.makedirs(folder)
+        with open(path, "wb") as fh:
+            fh.write(b"archive")
+        index = index_for_file(path)
+        index.remember_page_file("page:0123abcd", path, index.hash_of(path))
+        self.config.file_template = "{title}_{index}"
+        tasks, _ = self.tasks(has_full=False)
+        self.assertEqual(tasks[".7z"]["status"], DONE)
+        self.assertEqual(os.listdir(folder), [tasks[".7z"]["name"]])
+
+    def test_complete_posts_do_not_open_the_page(self):
+        self.resolver.relay = None
+        self.assertEqual(len(self.tasks(has_full=True)[0]), 2)
+
+    def test_unreadable_page_is_reported(self):
+        def fail(url):
+            raise requests.ConnectionError("offline")
+        self.resolver.relay = RelayLinks(self.resolver.names_of_post, fail)
+        tasks, _ = self.tasks(has_full=False)
+        self.assertEqual(len(tasks), 2)
+        self.assertIn("压缩包", self.resolver.last_page_error)
 
     def test_single_preview_only_file_in_a_complete_post(self):
         data = post(True)

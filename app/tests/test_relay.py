@@ -76,13 +76,13 @@ class FakeRelay:
 class EngineTests(te.EngineTests):
     """Runs against the same two local servers."""
 
-    def start(self, relay, digest=te.HASH, ext=".png", on_disk=None, preview=False):
+    def start(self, relay, digest=te.HASH, ext=".png", on_disk=None, preview=False, url=None):
         self.engine.relay = relay
         # /dead.bin: the permanent address answers 404 on every server
         path = os.path.join(self.tmp, "artist", "post", "1-a" + ext)
         ids, _ = self.store.add_tasks([{
             "name": "1-a" + ext, "path": path, "post_url": POST, "post_id": "2",
-            "url": f"{self.base_a}/data/404/{digest}{ext}", "error_kind": PREVIEW_ONLY}])
+            "url": url or f"{self.base_a}/data/404/{digest}{ext}", "error_kind": PREVIEW_ONLY}])
         if on_disk is not None:
             os.makedirs(os.path.dirname(path))
             with open(path, "wb") as fh:
@@ -125,6 +125,35 @@ class EngineTests(te.EngineTests):
         task, folder = self.start(FakeRelay(), ext=".zip")
         self.assertEqual(task.status, MISSING)
         self.assertFalse(os.path.exists(folder))
+
+    # ---- files only the page shows (no hash, no permanent address)
+    PAGE_ONLY = "https://t2.pawchive.pw/f/0123abcd/ok.zip"
+
+    def test_page_only_file_is_downloaded_and_remembered(self):
+        task, _ = self.start(FakeRelay(f"{self.base_a}/f/1/ok.bin"), ext=".zip", url=self.PAGE_ONLY)
+        self.assertEqual(task.status, DONE)
+        self.assertEqual(self.read(task.id), te.PAYLOAD)
+        self.assertEqual(index_for_file(task.path).hash_of_page_file("page:0123abcd"), te.HASH)
+
+    def test_page_only_file_already_there_is_not_downloaded_again(self):
+        task, folder = self.start(FakeRelay(f"{self.base_a}/f/1/ok.bin"), ext=".zip",
+                                  url=self.PAGE_ONLY, on_disk=te.PAYLOAD)
+        self.assertIn("校验完整", task.error)
+        self.assertEqual(os.listdir(folder), ["1-a.zip"])
+
+    def test_page_only_file_is_never_mixed_with_another_file(self):
+        for own in (b"my own file", te.PAYLOAD + b"longer"):
+            with self.subTest(size=len(own)):
+                self.tearDown()
+                self.setUp()
+                task, folder = self.start(FakeRelay(f"{self.base_a}/f/1/ok.bin"), ext=".zip",
+                                          url=self.PAGE_ONLY, on_disk=own)
+                self.assertEqual(self.read(task.id), te.PAYLOAD)
+                with open(os.path.join(folder, "1-a (old).zip"), "rb") as fh:
+                    self.assertEqual(fh.read(), own)
+
+    def test_expired_page_only_file(self):
+        self.assertEqual(self.start(FakeRelay(), ext=".zip", url=self.PAGE_ONLY)[0].status, MISSING)
 
     def test_original_replaces_preview_and_note(self):
         relay = FakeRelay(f"{self.base_a}/f/1/ok.bin")

@@ -27,7 +27,7 @@ import requests
 
 from .config import Config
 from .local_index import (
-    IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_thumbnail,
+    IMAGE_EXTS, PREVIEW_NOTE, content_hash, index_for_file, is_page_only, is_thumbnail,
     remove_note_if_unused, sha256_file, url_key,
 )
 from .relay import RelayLinks, preview_url
@@ -328,12 +328,22 @@ class DownloadEngine:
                     return "本地已有，内容一致"
 
         urls = self._order_by_health(mirror_urls(task.url, config.file_mirrors))
-        if task.error_kind != PREVIEW_ONLY:
+        if task.error_kind != PREVIEW_ONLY and not is_page_only(task.url):
             return self._fetch(task, urls, final, part, existing_final, config)
 
         note = self._from_temporary_link(task, final, part, existing_final, config)
         if note is not None:
+            if is_page_only(task.url):
+                # No hash is published: remember what was received, so the
+                # file is recognised later under any name.
+                index = index_for_file(final)
+                index.remember_page_file(url_key(task.url), final, index.hash_of(final))
             return note
+        if is_page_only(task.url):
+            if existing_final and not os.path.exists(part):
+                task.size = os.path.getsize(final)
+                return "已存在；临时链接已过期，无法核对"
+            raise _Missing("临时链接已没有或已过期")
         try:
             # Archived for good since? Two servers are enough to tell.
             return self._fetch(task, urls[:2], final, part, existing_final, config)
@@ -480,7 +490,8 @@ class DownloadEngine:
                 task.size = offset
                 if base == "part":
                     return self._finish(task, part, final, offset)
-                if content_hash(task.url):
+                size_differs = _parse_total(response, 0) not in (0, offset)
+                if content_hash(task.url) or (is_page_only(task.url) and size_differs):
                     raise _Corrupt("本地同名文件与服务器文件不一致")
                 return "已存在，校验完整"
             response.raise_for_status()
@@ -491,7 +502,9 @@ class DownloadEngine:
                     if total and total == offset and not content_hash(task.url):
                         task.size = total
                         return "已存在，校验完整"
-                    if total and total <= offset:
+                    # Without a hash, a mix of two files could not be noticed:
+                    # only .part files are continued then, never a named file.
+                    if (total and total <= offset) or is_page_only(task.url):
                         raise _Corrupt("本地同名文件与服务器文件不一致")
                     # Probably an unfinished old download: continue it on a
                     # copy, so the original stays untouched if it is not.

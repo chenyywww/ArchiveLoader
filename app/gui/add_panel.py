@@ -431,6 +431,9 @@ class AddPanel(QWidget):
                 s.add_progress.emit(done, total, entry.title or entry.post_id)
                 try:
                     tasks, _folder, renames = self.resolver.tasks_for_post(entry, cancel)
+                    if self.resolver.last_page_error:
+                        s.log.emit(f"{entry.title or entry.post_id}：{self.resolver.last_page_error}；"
+                                   "可稍后重新添加这个帖子")
                     for old, aside in self.resolver.last_set_aside:
                         s.log.emit(f"同名的其他文件已改名保留：{os.path.basename(aside)}")
                     if tasks or renames:
