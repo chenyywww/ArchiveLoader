@@ -32,8 +32,10 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
 
 def is_thumbnail(url: str) -> bool:
-    """A site-generated preview (.../thumbnail/data/...), not the original."""
-    return "/thumbnail/" in urlparse(url).path
+    """A reduced image made by the site, not the original: .../thumbnail/data/...
+    or BOOTH's ..._base_resized.jpg."""
+    path = urlparse(url).path
+    return "/thumbnail/" in path or os.path.splitext(path)[0].endswith("_base_resized")
 
 
 def is_page_only(url: str) -> bool:
@@ -56,7 +58,7 @@ def url_key(url: str) -> str:
         return "page:" + urlparse(url).path.split("/")[2]
     name = os.path.basename(urlparse(url).path).lower()
     stem = os.path.splitext(name)[0]
-    return f"thumb:{stem}" if is_thumbnail(url) else stem
+    return f"thumb:{stem.removesuffix('_base_resized')}" if is_thumbnail(url) else stem
 
 
 def content_hash(url: str) -> Optional[str]:

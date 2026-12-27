@@ -204,7 +204,11 @@ class SettingsDialog(QDialog):
         mirrors_layout.addWidget(self.mirrors_edit)
         mirrors_layout.addWidget(restore)
 
+        self.adult_check = QCheckBox("我已满 18 岁（BOOTH 打开成人商品页时的年龄确认）")
+        self.adult_check.setChecked(self._config.booth_adult)
+
         layout.addWidget(domains_box)
+        layout.addWidget(self.adult_check)
         layout.addWidget(mirrors_box, 1)
         return page
 
@@ -249,6 +253,7 @@ class SettingsDialog(QDialog):
         c.post_info = self.info_combo.currentData()
         c.quick_resolve = self.quick_check.isChecked()
         c.api_delay = self.delay_spin.value()
+        c.booth_adult = self.adult_check.isChecked()
         c.file_mirrors = mirrors
         c.domains = {**self._domains, "kemono": kemono, "coomer": coomer}
         self.accept()

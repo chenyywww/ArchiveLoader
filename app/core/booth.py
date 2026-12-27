@@ -6,6 +6,10 @@ category or search. Only what the site shows to everyone is read; purchased
 files are not. When BOOTH asks for a human check the program stops: it neither
 solves nor works around it.
 
+The item data (.json) only names the reduced images shown on the page
+("..._base_resized.jpg", at most about 1024 px). The enlarged images a click
+opens are named by the item page itself (data-origin), so both are read.
+
 An item is translated into the same shape as a post, so naming, recognising
 existing files and downloading are shared with the other sites.
 """
@@ -13,6 +17,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
@@ -106,12 +111,28 @@ def next_page(text: str, address: str) -> str:
     return ""
 
 
-def as_post(item: Dict[str, Any]) -> Dict[str, Any]:
+def image_key(url: str) -> str:
+    """The same for an enlarged image and its reduced version."""
+    stem = os.path.splitext(os.path.basename(urlparse(url).path))[0]
+    return stem.removesuffix("_base_resized")
+
+
+def enlarged_images(page: str) -> Dict[str, str]:
+    """{image_key: address} of the images a click on the item page opens."""
+    found: Dict[str, str] = {}
+    for value in re.findall(r'\bdata-origins?="([^"]*)"', page):
+        for address in re.findall(r'https://[^"\s,\]]+', html.unescape(value).replace("\\/", "/")):
+            found.setdefault(image_key(address), address)
+    return found
+
+
+def as_post(item: Dict[str, Any], enlarged: Dict[str, str]) -> Dict[str, Any]:
     shop = item.get("shop") or {}
     files = []
     for image in item.get("images") or []:
         address = image.get("original")
         if address:
+            address = enlarged.get(image_key(address), address)
             # The site's names are random ids: files are simply numbered.
             files.append({"name": os.path.splitext(urlparse(address).path)[1] or ".jpg",
                           "url": address, "preview_only": False})
@@ -124,20 +145,33 @@ def as_post(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class Booth:
-    def __init__(self, fetch: Optional[Callable[[str], requests.Response]] = None):
+    def __init__(self, fetch: Optional[Callable[[str, Dict[str, str]], requests.Response]] = None):
         self._session = requests.Session()
         self._session.headers.update(init_headers)
-        self._fetch = fetch or (lambda url: self._session.get(url, timeout=(15, 40)))
+        self._fetch = fetch or (lambda url, cookies: self._session.get(
+            url, cookies=cookies, timeout=(15, 40)))
         self._blocked_until = 0.0
+        # Asks the user whether they are 18 or older, as BOOTH does before it
+        # opens an adult item. Called from worker threads.
+        self.confirm_adult: Callable[[], bool] = lambda: False
+        self.declined = False   # don't ask again for every item of one batch
+        self._ask_lock = threading.Lock()
 
-    def _get(self, url: str, check: Optional[Callable[[], None]]) -> requests.Response:
+    def _is_adult(self) -> bool:
+        with self._ask_lock:
+            if not self.declined:
+                self.declined = not self.confirm_adult()
+            return not self.declined
+
+    def _get(self, url: str, check: Optional[Callable[[], None]],
+             cookies: Optional[Dict[str, str]] = None) -> requests.Response:
         last = ""
         for attempt in range(3):
             if time.time() < self._blocked_until:
                 raise ResolveError("BOOTH 要求真人验证，已停止请求。请过一会儿再试")
             limiter.wait(url, check, spaced=True)
             try:
-                response = self._fetch(url)
+                response = self._fetch(url, cookies or {})
             except requests.RequestException as error:
                 last = str(error)
                 continue
@@ -175,4 +209,14 @@ class Booth:
             item = self._get(item_url(item_id) + ".json", check).json()
         except ValueError as error:
             raise ResolveError(f"商品 {item_id} 数据格式异常") from error
-        return as_post(item)
+        if not item.get("images"):
+            return as_post(item, {})
+        cookies = {}
+        if item.get("is_adult"):
+            if not self._is_adult():
+                raise ResolveError("这是成人商品，BOOTH 要求先确认已满 18 岁")
+            cookies = {"adult": "t"}  # what "yes" on BOOTH's own question sets
+        page = self._get(item_url(item_id), check, cookies).text
+        if "js-approve-adult" in page:
+            raise ResolveError(f"商品 {item_id}：BOOTH 仍在询问年龄，读不到大图地址")
+        return as_post(item, enlarged_images(page))

@@ -37,6 +37,13 @@ CARDS = """<ul><li class="item-card l-card" data-product-brand="testshop" data-p
  data-product-name="Short"></li></ul><a rel="next" href="?page=2"></a>"""
 
 
+def item_page(images=2):
+    """The site's item page: the enlarged images, each with its own type."""
+    return "".join(f'<img src="https://booth.pximg.net/uid/i/11/img{i}_base_resized.jpg" '
+                   f'data-origin="https://booth.pximg.net/uid/i/11/img{i}.{"png" if i else "jpg"}">'
+                   for i in range(images))
+
+
 def item(images=2):
     base = "https://booth.pximg.net/%suid/i/11/img%d_base_resized.jpg"
     return {"id": 11, "name": "Item", "published_at": "2026-02-03T04:05:06.000+09:00", "shop": SHOP,
@@ -67,8 +74,9 @@ class BoothTests(unittest.TestCase):
         local_index._registry.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def fetch(self, url):
+    def fetch(self, url, cookies):
         self.asked.append(url)
+        self.cookies = cookies
         page = self.pages[url]
         return page if isinstance(page, SimpleNamespace) else answer(page, url=url)
 
@@ -134,6 +142,7 @@ class BoothTests(unittest.TestCase):
     # ------------------------------------------------------------ items
     def entry(self, images=2):
         self.pages[booth.item_url("11") + ".json"] = json.dumps(item(images))
+        self.pages[booth.item_url("11")] = item_page(images)
         return self.resolver.single_post(parse_link("https://booth.pm/ja/items/11"), "")
 
     def test_item_becomes_tasks_for_the_large_images(self):
@@ -142,9 +151,40 @@ class BoothTests(unittest.TestCase):
         tasks, folder, _ = self.resolver.tasks_for_post(entry)
         self.assertEqual(os.path.relpath(folder, self.tmp),
                          os.path.join("Test Shop (BOOTH)", "2026-02-03Item (BOOTH)"))
-        self.assertEqual([t["name"] for t in tasks], ["1.jpg", "2.jpg"])
-        self.assertFalse(any("/c/72x72" in t["url"] for t in tasks))
-        self.assertEqual(len(self.asked), 1)  # nothing is requested twice
+        self.assertEqual([t["name"] for t in tasks], ["1.jpg", "2.png"])
+        self.assertEqual([t["url"].rsplit("/", 1)[1] for t in tasks], ["img0.jpg", "img1.png"])
+        self.assertEqual(len(self.asked), 2)  # data and page, nothing twice
+        self.assertEqual(self.cookies, {})    # no age statement for ordinary items
+
+    def test_image_missing_on_the_page_is_marked_as_preview(self):
+        self.entry()
+        self.pages[booth.item_url("11")] = item_page(1)
+        entry = self.resolver.single_post(parse_link("https://booth.pm/ja/items/11"), "")
+        tasks, _, _ = self.resolver.tasks_for_post(entry)
+        self.assertEqual([local_index.is_thumbnail(t["url"]) for t in tasks], [False, True])
+        self.assertEqual(url_key(tasks[1]["url"]), "thumb:img1")
+
+    def test_images_in_a_list_attribute(self):
+        page = '<div data-origins="[&quot;https:\\/\\/x.net\\/a.png&quot;,&quot;https://x.net/b.jpg&quot;]">'
+        self.assertEqual(booth.enlarged_images(page),
+                         {"a": "https://x.net/a.png", "b": "https://x.net/b.jpg"})
+
+    def test_adult_item_asks_first(self):
+        self.pages[booth.item_url("11") + ".json"] = json.dumps({**item(), "is_adult": True})
+        self.pages[booth.item_url("11")] = item_page()
+        link, answers, asked = parse_link("https://booth.pm/ja/items/11"), [False, True], []
+        self.resolver.booth.confirm_adult = lambda: asked.append(1) or answers[min(len(asked), 2) - 1]
+        for _ in range(2):  # "no" holds for the whole batch
+            with self.assertRaisesRegex(ResolveError, "18"):
+                self.resolver.single_post(link, "")
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn(booth.item_url("11"), self.asked)
+        self.resolver.booth.declined = False  # the user tries again
+        self.assertEqual(self.resolver.single_post(link, "").file_count, 2)
+        self.assertEqual(self.cookies, {"adult": "t"})
+        self.pages[booth.item_url("11")] = '<li class="js-approve-adult">'
+        with self.assertRaisesRegex(ResolveError, "年龄"):
+            self.resolver.single_post(link, "")
 
     def test_listed_item_is_opened_when_added(self):
         self.entry()
@@ -171,10 +211,25 @@ class BoothTests(unittest.TestCase):
         for task in tasks:
             with open(task["path"], "rb") as fh:
                 self.assertEqual(fh.read(), task["url"].encode())
-        self.assertEqual(sorted(n for n in os.listdir(folder)), ["1.jpg", "2.jpg"])
+        self.assertEqual(sorted(n for n in os.listdir(folder)), ["1.png", "2.jpg"])
 
 
 class EngineTests(te.EngineTests):
+    def test_enlarged_image_replaces_the_reduced_one(self):
+        path = os.path.join(self.tmp, "shop", "item", "1.jpg")
+        base = {"name": "1.jpg", "path": path, "post_id": "11"}
+        ids, _ = self.store.add_tasks([{**base, "url": f"{self.base_a}/i/ok_base_resized.jpg"}])
+        self.engine.start()
+        self.assertEqual(self.wait(ids[0], {DONE}).status, DONE)
+        self.assertTrue(index_for_file(path).is_preview(path))
+        again, same = self.store.add_tasks([{**base, "url": f"{self.base_a}/i/ok.jpg"}])
+        self.assertEqual((again, same), ([], ids))
+        self.assertEqual(self.store.get_many(ids)[0].status, "queued")
+        self.engine.wake()
+        self.assertEqual(self.wait(ids[0], {DONE}).status, DONE)
+        self.assertFalse(index_for_file(path).is_preview(path))
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["1.jpg"])
+
     def test_file_without_published_hash_is_remembered(self):
         path = os.path.join(self.tmp, "shop", "item", "1.jpg")
         ids, _ = self.store.add_tasks([{"name": "1.jpg", "path": path, "url": f"{self.base_a}/i/11/ok.bin"}])

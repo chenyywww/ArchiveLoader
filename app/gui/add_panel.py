@@ -237,6 +237,7 @@ class AddPanel(QWidget):
                 self.input_error.show()
             return
 
+        self.resolver.booth.declined = False
         self._listing_cancel.set()
         self._listing_cancel = threading.Event()
         self._generation += 1
@@ -399,6 +400,7 @@ class AddPanel(QWidget):
         entries = self._checked_entries()
         if not entries:
             return
+        self.resolver.booth.declined = False
         order_oldest = self.resolver.config_provider().process_from_oldest
         entries.sort(key=lambda e: (e.published, int(e.post_id) if e.post_id.isdigit() else 0),
                      reverse=not order_oldest)

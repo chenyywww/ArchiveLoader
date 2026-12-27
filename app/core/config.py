@@ -58,6 +58,8 @@ class Config:
     # Write post_info.md/.txt into each post folder.
     save_info: bool = False
     post_info: str = "md"
+    # The user told BOOTH's question that they are 18 or older.
+    booth_adult: bool = False
     file_mirrors: Dict[str, List[str]] = field(default_factory=default_file_mirrors)
     # Placeholders: {date} {title} {service} {id} {artist}; files also {index} {name}.
     folder_template: str = DEFAULT_FOLDER_TEMPLATE

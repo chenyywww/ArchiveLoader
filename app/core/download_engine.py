@@ -324,7 +324,7 @@ class DownloadEngine:
 
         expected = content_hash(task.url)
         existing_final = os.path.exists(final) and os.path.getsize(final) > 0
-        if existing_final and expected and index_for_file(final).is_preview(final):
+        if existing_final and not is_thumbnail(task.url) and index_for_file(final).is_preview(final):
             existing_final = False  # our own preview, not (part of) the original
         if existing_final and not os.path.exists(part):
             if not config.verify_existing:

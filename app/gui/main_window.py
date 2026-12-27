@@ -44,6 +44,7 @@ FILTERS = [
 class _Bridge(QObject):
     log = Signal(str)
     done = Signal(list, str)
+    ask_adult = Signal()
 
 
 class MainWindow(QMainWindow):
@@ -59,6 +60,9 @@ class MainWindow(QMainWindow):
         self._bridge = _Bridge()
         self._bridge.log.connect(self._log)
         self._bridge.done.connect(self._on_refresh_done)
+        # The asking worker thread waits until the question is answered.
+        self._bridge.ask_adult.connect(self._ask_adult, Qt.BlockingQueuedConnection)
+        self.resolver.booth.confirm_adult = self._confirm_adult
 
         self.setWindowTitle("ArchiveLoader")
         self.resize(1400, 820)
@@ -389,6 +393,7 @@ class MainWindow(QMainWindow):
         if not tasks:
             return
         self._refreshing = True
+        self.resolver.booth.declined = False
         self._log(f"正在向网站获取 {len({(t.site, t.user_id, t.post_id) for t in tasks})} 个帖子的最新下载地址……")
         threading.Thread(target=self._refresh_worker, args=(tasks,), daemon=True).start()
 
@@ -440,6 +445,21 @@ class MainWindow(QMainWindow):
         self._bridge.done.emit([t.id for t in tasks if t.id not in gone_set], summary)
         if gone:
             self.engine.notify_changed(gone)
+
+    def _confirm_adult(self) -> bool:
+        if not self.config.booth_adult:
+            self._bridge.ask_adult.emit()
+        return self.config.booth_adult
+
+    def _ask_adult(self) -> None:
+        answer = QMessageBox.question(
+            self, "BOOTH 年龄确认",
+            "这是 BOOTH 的成人商品。BOOTH 打开这类商品页前会询问年龄。\n\n"
+            "你已满 18 岁吗？\n\n选“是”会记住，以后不再询问（可在设置 → 站点与服务器里取消）。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.config.booth_adult = True
+            save_config(self.config)
 
     def _on_refresh_done(self, ids: List[int], summary: str) -> None:
         self._refreshing = False
