@@ -131,13 +131,22 @@ class BoothTests(unittest.TestCase):
         self.assertEqual(booth.next_page('<a rel="next" href="https://evil.example/">',
                                          "https://testshop.booth.pm/items"), "")
 
-    def test_human_check_stops_everything(self):
+    def test_human_check_fails_only_that_page(self):
         url = "https://testshop.booth.pm/items"
         self.pages = {url: answer("", 403, **{"cf-mitigated": "challenge"})}
-        for _ in range(3):
-            with self.assertRaisesRegex(ResolveError, "真人验证"):
-                self.listing(url)
-        self.assertEqual(len(self.asked), 1)
+        with self.assertRaisesRegex(ResolveError, "真人验证"):
+            self.listing(url)
+        self.assertEqual(len(self.asked), 1)  # not repeated by itself
+        self.pages[url] = shop_page([1])
+        self.assertEqual(len(self.listing(url)), 1)  # the user can retry at once
+
+    def test_unknown_shop_does_not_stop_the_others(self):
+        good, bad = "https://testshop.booth.pm/items", "https://httpstestshop.booth.pm/items"
+        self.pages = {good: shop_page([1]),
+                      bad: answer("", 403, "https://booth.pm/", **{"cf-mitigated": "challenge"})}
+        with self.assertRaisesRegex(ResolveError, "没有“httpstestshop”这个店铺.*://"):
+            self.listing("https://httpstestshop.booth.pm")
+        self.assertEqual(len(self.listing("https://testshop.booth.pm/")), 1)
 
     # ------------------------------------------------------------ items
     def entry(self, images=2):

@@ -75,7 +75,7 @@ class EngineTests(te.EngineTests):
         self.assertGreaterEqual(min(times[1:]) - times[0], 1.9)
         self.assertEqual(len(times), 3)
 
-    def test_missing_file_asks_two_servers_and_is_remembered(self):
+    def test_missing_file_asks_two_servers_and_can_be_retried_at_once(self):
         extra = te.start_server("C")
         self.addCleanup(extra.server_close)
         self.addCleanup(extra.shutdown)
@@ -86,9 +86,11 @@ class EngineTests(te.EngineTests):
         self.wait(task_id, {MISSING})
         self.assertEqual([server for server, _, _ in te.Handler.log], ["A", "B"])
         self.engine.queue([task_id], [MISSING])
-        time.sleep(0.2)
-        self.assertIn("刚查过", self.wait(task_id, {MISSING}).error)
-        self.assertEqual(len(te.Handler.log), 2)
+        end = time.time() + 5
+        while len(te.Handler.log) < 4 and time.time() < end:
+            time.sleep(0.02)
+        self.wait(task_id, {MISSING})
+        self.assertEqual([server for server, _, _ in te.Handler.log], ["A", "B", "A", "B"])
 
 
 for _name in [n for n in dir(te.EngineTests) if n.startswith("test_")]:

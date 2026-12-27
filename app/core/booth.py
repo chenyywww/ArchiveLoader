@@ -3,8 +3,8 @@ BOOTH (booth.pm): the public display images of shop items.
 
 Links:  an item, a shop (all pages, or one with ?page=N), or one page of a
 category or search. Only what the site shows to everyone is read; purchased
-files are not. When BOOTH asks for a human check the program stops: it neither
-solves nor works around it.
+files are not. A page answered with a human check is reported as unreadable;
+other links are not affected.
 
 The item data (.json) only names the reduced images shown on the page
 ("..._base_resized.jpg", at most about 1024 px). The enlarged images a click
@@ -18,7 +18,6 @@ import json
 import os
 import re
 import threading
-import time
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
@@ -29,7 +28,6 @@ from .politeness import limiter
 from .session import init_headers
 
 DOMAIN = "booth.pm"
-STOP_AFTER_CHECK = 600.0   # ask nothing for this long after a human check
 _NOT_SHOPS = {"www", "accounts", "manage", "asset", "apps", "api"}
 _CARD = re.compile(r'<li\b[^>]*\bdata-product-id="\d+"[^>]*>.*?(?=<li\b[^>]*\bdata-product-id=|</ul>|\Z)',
                    re.S)
@@ -65,6 +63,12 @@ def parse(url: str) -> LinkInfo:
     if not shop and parts and parts[0] in ("browse", "search", "items"):
         return LinkInfo(url, "booth", DOMAIN, "booth", "", "", url, True)
     raise ResolveError("无法识别的 BOOTH 链接，支持：商品、店铺、分类页或搜索页")
+
+
+def _no_shop(url: str) -> ResolveError:
+    shop = urlparse(url).netloc.split(".")[0]
+    hint = "，链接开头可能少了“://”" if shop.startswith("http") else ""
+    return ResolveError(f"BOOTH 上没有“{shop}”这个店铺，请检查链接{hint}")
 
 
 def item_url(item_id: str) -> str:
@@ -150,7 +154,6 @@ class Booth:
         self._session.headers.update(init_headers)
         self._fetch = fetch or (lambda url, cookies: self._session.get(
             url, cookies=cookies, timeout=(15, 40)))
-        self._blocked_until = 0.0
         # Asks the user whether they are 18 or older, as BOOTH does before it
         # opens an adult item. Called from worker threads.
         self.confirm_adult: Callable[[], bool] = lambda: False
@@ -167,20 +170,22 @@ class Booth:
              cookies: Optional[Dict[str, str]] = None) -> requests.Response:
         last = ""
         for attempt in range(3):
-            if time.time() < self._blocked_until:
-                raise ResolveError("BOOTH 要求真人验证，已停止请求。请过一会儿再试")
             limiter.wait(url, check, spaced=True)
             try:
                 response = self._fetch(url, cookies or {})
             except requests.RequestException as error:
                 last = str(error)
                 continue
+            if urlparse(url).path != "/" and urlparse(response.url).path in ("", "/"):
+                # An unknown shop is sent to the front page, which shows a
+                # human check of its own: that says nothing about other pages.
+                raise _no_shop(url)
             if limiter.note(response):
                 last = "网站提示请求过于频繁"
                 continue
             if response.headers.get("cf-mitigated") == "challenge":
-                self._blocked_until = time.time() + STOP_AFTER_CHECK
-                raise ResolveError("BOOTH 要求真人验证，程序不会绕过，已停止请求。请过一会儿再试")
+                raise ResolveError("BOOTH 对这个页面返回了真人验证，程序读不到内容"
+                                   "（浏览器里不一定会看到）。可以直接重试")
             if response.status_code == 404:
                 raise ResolveError("BOOTH 上没有这个页面，可能已下架")
             if response.status_code < 400:

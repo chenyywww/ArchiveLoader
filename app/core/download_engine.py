@@ -420,15 +420,11 @@ class DownloadEngine:
         unreachable = 0
 
         use_final = existing_final  # try to continue an existing same-named file
-        asked = remembered = in_trouble = breaks = 0
+        asked = in_trouble = breaks = 0
         for url in urls:
             if not_found >= MAX_NOT_FOUND or in_trouble >= MAX_NOT_FOUND:
                 break  # enough to tell; don't bother every server
             asked += 1
-            if limiter.known_not_found(url):
-                not_found += 1
-                remembered += 1
-                continue
             attempt = 0
             while attempt < retries:
                 self._check_stop(task.id)
@@ -455,8 +451,6 @@ class DownloadEngine:
                     code = error.response.status_code if error.response is not None else 0
                     if code in (404, 410):
                         not_found += 1
-                        if not is_page_only(url):
-                            limiter.remember_not_found(url)
                         break  # next mirror
                     last_error = error
                     if error.response is not None and limiter.note(error.response) and breaks < 5:
@@ -480,8 +474,7 @@ class DownloadEngine:
                     task.size = os.path.getsize(final)
                     return "已存在；服务器已删除原文件，无法校验"
                 raise _Missing("服务器无此文件；本地同名文件内容不一致（已保留，未改动）")
-            when = "，一小时内刚查过" if remembered == not_found else ""
-            raise _Missing(f"服务器无此文件（{not_found} 个服务器均为 404{when}）")
+            raise _Missing(f"服务器无此文件（{not_found} 个服务器均为 404）")
         if not_found:
             # Mixed answers: some servers lack the file, others failed for
             # another reason (busy, rate limit, unreachable) - worth a retry.

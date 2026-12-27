@@ -6,7 +6,6 @@ talks to them (API, post pages, file servers), per site, not per server.
 * A site that answers 429 (or 503 with Retry-After) gets a break from ALL
   requests, for as long as it asks, else 1, 2, 4... minutes.
 * At most MAX_WORKERS downloads at once.
-* An address that answered 404 is not asked again for a while.
 
 Nothing here runs on its own: every request starts with a user action.
 """
@@ -23,7 +22,6 @@ MAX_NOT_FOUND = 2          # servers asked before a file counts as missing
 REQUEST_INTERVAL = 1.0
 DEFAULT_BREAK = 60.0
 LONGEST_BREAK = 3600.0
-NOT_FOUND_TTL = 3600.0
 
 
 def site_of(url: str) -> str:
@@ -51,7 +49,6 @@ class SiteLimiter:
         self._next: Dict[str, float] = {}
         self._break_until: Dict[str, float] = {}
         self._strikes: Dict[str, int] = {}
-        self._not_found: Dict[str, float] = {}
         self.on_break: Callable[[str, float], None] = lambda site, seconds: None
 
     def wait(self, url: str, check: Optional[Callable[[], None]] = None,
@@ -93,18 +90,6 @@ class SiteLimiter:
             with self._lock:
                 self._strikes.pop(site, None)
         return False
-
-    # ------------------------------------------------- remembered 404s
-    def remember_not_found(self, url: str) -> None:
-        with self._lock:
-            now = time.time()
-            if len(self._not_found) > 20000:
-                self._not_found = {u: t for u, t in self._not_found.items() if t > now}
-            self._not_found[url] = now + NOT_FOUND_TTL
-
-    def known_not_found(self, url: str) -> bool:
-        with self._lock:
-            return self._not_found.get(url, 0.0) > time.time()
 
 
 limiter = SiteLimiter()
