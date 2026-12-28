@@ -195,6 +195,11 @@ class TaskStore:
             updates.update(url=task.url, content_key=task.content_key, status=task.status,
                            error=task.error, error_kind=task.error_kind,
                            size=task.size, downloaded=task.downloaded, attempts=0)
+        elif (row["status"] == DONE and task.status == QUEUED and row["content_key"]
+              and task.content_key != row["content_key"]):
+            # same name, but the site has another file there now
+            updates.update(content_key=task.content_key, status=QUEUED, error="",
+                           error_kind=task.error_kind, size=0, downloaded=0, attempts=0)
         elif task.status == DONE and row["status"] != DONE:
             updates.update(status=DONE, size=task.size, downloaded=task.size,
                            error=task.error, error_kind="")

@@ -33,6 +33,7 @@ QPlainTextEdit { font-family: Consolas, "Microsoft YaHei UI"; }
 
 
 def main() -> int:
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QFont, QFontDatabase
     from PySide6.QtWidgets import QApplication
 
@@ -45,6 +46,7 @@ def main() -> int:
     if needs_migration():  # files from the original downloader's layout
         _log, moves = migrate()
 
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)  # for the Pixiv login page
     app = QApplication(sys.argv)
     app.setApplicationName("ArchiveLoader")
     app.setStyle("Fusion")

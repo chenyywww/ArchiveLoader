@@ -1,6 +1,6 @@
 # ArchiveLoader
 
-Kemono / Coomer 类存档站和 BOOTH 展示图的桌面下载工具：粘贴链接，勾选要下的内容，批量下载。
+Kemono / Coomer 类存档站、Pixiv 作品和 BOOTH 展示图的桌面下载工具：粘贴链接，勾选要下的内容，批量下载。
 失败的文件可以单独重试，已下载的内容按文件内容识别、不会重复下载。
 
 需要 Python 3.10+（Windows）。
@@ -49,6 +49,24 @@ python app\main.py
 - **不留空文件夹**：帖子文件夹只在真正下载到内容时才创建。
 - **作者新增的文件也能下到**：重新添加作者或帖子时，以网站当前的数据为准，不会被旧缓存挡住。
 - **文件夹和程序生成的文件名用英文**（downloads、data、README_previews_only.txt、post_info.md、xxx (old).jpg），避免系统语言不同导致乱码；作品文件夹保持网站上的语言。
+
+## Pixiv
+
+- 支持作品链接（`/artworks/数字`）和用户作品页（`/users/数字/artworks`，也可以是 `illustrations`、`manga` 或带标签的页面）。
+- 下载原图，保存为 `作者 (Pixiv)\日期标题 (Pixiv)\1-作品ID_p0.png`。作者换过图的作品，重新添加会下载新图，旧图改名保留。
+- 动图下载为原尺寸的逐帧图片压缩包，文件名里带每帧的毫秒数，如 `123_ugoira_50ms.zip`。
+- 不登录只能看到全年龄作品。其他作品用菜单“账号 → 登录 Pixiv”在官方页面登录；程序不接触密码，登录状态由 Windows 加密后只存在本机，只发给 pixiv.net。能看到哪些作品取决于账号自己的显示设置。
+- 也可以直接用浏览器里的登录，见下一节。
+
+## 从浏览器交给 ArchiveLoader
+
+Chrome / Edge 插件 [流光 Catchlight](https://github.com/chenyywww/Catchlight-browser-extension) 可以把正在看的网页交给本程序：
+
+1. 打开 ArchiveLoader，在浏览器里照常登录 Pixiv，打开作者或作品页。
+2. 点插件图标 → “交给 ArchiveLoader”。第一次使用时，本程序会弹窗问是否允许连接。
+3. 本程序直接列出作品。Kemono / Coomer 类站点和 BOOTH 的网页也可以这样交过来。
+
+本程序只在 127.0.0.1（本机）接收，只回应浏览器插件，不回应网页。Pixiv 的登录状态只在你点按钮时传递。菜单“账号 → 断开浏览器插件”可以取消配对。
 
 ## BOOTH
 

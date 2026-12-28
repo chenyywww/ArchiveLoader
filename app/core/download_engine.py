@@ -41,6 +41,7 @@ from .task_store import (
 CHUNK = 64 * 1024
 PROGRESS_INTERVAL = 0.25
 PREVIEW_DONE = "预览图（网站未提供原图）"
+REFERERS = {"i.pximg.net": "https://www.pixiv.net/"}  # answers 403 without it
 HOST_DOWN_SECONDS = 300  # skip a host that refused/timed out a connection
 
 
@@ -498,6 +499,9 @@ class DownloadEngine:
             base, offset = "none", 0
 
         request_headers = {"Range": f"bytes={offset}-"} if offset else {}
+        referer = REFERERS.get(urlparse(url).netloc.lower())
+        if referer:
+            request_headers["Referer"] = referer
         timeout = (min(10, config.timeout), config.timeout)
         try:
             response = session.get(url, stream=True, timeout=timeout,

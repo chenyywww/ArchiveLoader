@@ -14,7 +14,7 @@ class Cancelled(Exception):
 @dataclass
 class LinkInfo:
     url: str
-    site: str        # "kemono" / "coomer" / "booth"
+    site: str        # "kemono" / "coomer" / "booth" / "pixiv"
     domain: str      # e.g. pawchive.pw
     service: str
     user_id: str

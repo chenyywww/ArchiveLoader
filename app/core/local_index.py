@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 INDEX_NAME = ".kcd_index.json"
 _TMP_SUFFIX = ".kcdtmp"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_PIXIV_DATE = re.compile(r"/img-(?:original|zip-ugoira)/img/((?:\d+/){6})")
 
 
 # ---------------------------------------------------------------- hashing
@@ -56,8 +57,12 @@ def url_key(url: str) -> str:
     Files known only from a temporary link are identified by the site's id."""
     if is_page_only(url):
         return "page:" + urlparse(url).path.split("/")[2]
-    name = os.path.basename(urlparse(url).path).lower()
+    path = urlparse(url).path
+    name = os.path.basename(path).lower()
     stem = os.path.splitext(name)[0]
+    dated = _PIXIV_DATE.match(path)
+    if dated:  # an image the artist replaced keeps its name, only the time changes
+        return re.sub(r"\D", "", dated.group(1)) + "_" + stem
     return f"thumb:{stem.removesuffix('_base_resized')}" if is_thumbnail(url) else stem
 
 

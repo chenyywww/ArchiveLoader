@@ -27,6 +27,7 @@ LINK_SPLIT = re.compile(r"[\s,，;；]+")
 class _Signals(QObject):
     listing_page = Signal(int, list)          # generation, entries
     listing_status = Signal(int, str)
+    listing_note = Signal(int, str)           # shown below the final status
     listing_done = Signal(int, bool)          # generation, cancelled
     add_progress = Signal(int, int, str)      # done, total, current
     add_tasks = Signal(list, list)            # task dicts of one post, renames
@@ -59,6 +60,7 @@ class AddPanel(QWidget):
         self._generation = 0
         self._listing_cancel = threading.Event()
         self._entries: Dict[str, PostEntry] = {}
+        self._listing_note = ""
         self._add_queue: "queue.Queue[List[PostEntry]]" = queue.Queue()
         self._add_cancel = threading.Event()
         self._add_total = 0
@@ -78,6 +80,7 @@ class AddPanel(QWidget):
         s = self.signals
         s.listing_page.connect(self._on_listing_page)
         s.listing_status.connect(self._on_listing_status)
+        s.listing_note.connect(self._on_listing_note)
         s.listing_done.connect(self._on_listing_done)
         s.add_progress.connect(self._on_add_progress)
         s.add_tasks.connect(self.tasks_ready.emit)
@@ -94,7 +97,8 @@ class AddPanel(QWidget):
             "每行一个，可混合粘贴：\n"
             "  作者主页：https://网站/服务/user/作者ID\n"
             "  单个帖子：https://网站/服务/user/作者ID/post/帖子ID\n"
-            "  BOOTH 商品、店铺、分类页或搜索页（分类和搜索只读取粘贴的那一页）"
+            "  BOOTH 商品、店铺、分类页或搜索页（分类和搜索只读取粘贴的那一页）\n"
+            "  Pixiv 作品或用户作品页（全年龄以外的作品需先登录：菜单“账号”）"
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
@@ -210,6 +214,11 @@ class AddPanel(QWidget):
         self.job_frame = frame
         return frame
 
+    def open_link(self, url: str) -> None:
+        """A page sent from the browser: list it as if it had been pasted."""
+        self.links_edit.setPlainText(url)
+        self._start_listing()
+
     # ========================================================== step 1→2
     def _start_listing(self) -> None:
         raw = [p for p in LINK_SPLIT.split(self.links_edit.toPlainText()) if p.strip()]
@@ -242,6 +251,7 @@ class AddPanel(QWidget):
         self._listing_cancel = threading.Event()
         self._generation += 1
         self._entries.clear()
+        self._listing_note = ""
         self.tree.clear()
         self.filter_edit.clear()
         self.list_busy.show()
@@ -272,6 +282,9 @@ class AddPanel(QWidget):
                             s.listing_status.emit(
                                 generation, f"{_prefix}{_artist}：已读取第 {page} 页")
                         self.resolver.list_posts(link, artist, on_page, cancel)
+                        if link.site == "pixiv" and self.resolver.pixiv.notice:
+                            s.log.emit(self.resolver.pixiv.notice)
+                            s.listing_note.emit(generation, self.resolver.pixiv.notice)
                 except Cancelled:
                     raise
                 except Exception as error:  # noqa: BLE001
@@ -315,6 +328,10 @@ class AddPanel(QWidget):
         if generation == self._generation:
             self.list_status.setText(text)
 
+    def _on_listing_note(self, generation: int, text: str) -> None:
+        if generation == self._generation:
+            self._listing_note = text
+
     def _on_listing_done(self, generation: int, cancelled: bool) -> None:
         if generation != self._generation:
             return
@@ -327,6 +344,8 @@ class AddPanel(QWidget):
             self.list_status.setText(f"共 {total} 个帖子，{files}。勾选后加入下载队列。")
         else:
             self.list_status.setText("没有读取到帖子，请检查链接后返回重试。")
+        if self._listing_note:
+            self.list_status.setText(f"{self.list_status.text()}\n{self._listing_note}")
 
     def _go_back(self) -> None:
         self._listing_cancel.set()

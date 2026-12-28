@@ -1,7 +1,8 @@
 """
 Turn links into posts, and posts into download tasks.
 
-This module talks to Kemono / Coomer; BOOTH is handled by booth.py. Everything
+This module talks to Kemono / Coomer; BOOTH is handled by booth.py, Pixiv
+by pixiv.py. Everything
 from the file list on (naming, recognising files, tasks) is shared.
 
 File naming and folder layout follow the existing CLI exactly
@@ -20,7 +21,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import booth
+from . import booth, pixiv
 from .config import CACHE_DIR, Config, get_domains
 from .local_index import (  # noqa: F401 (url_key re-exported)
     content_hash, drop_previews, get_index, reconcile, url_key,
@@ -51,11 +52,13 @@ def parse_link(url: str) -> LinkInfo:
         domain = domain[4:]
     if booth.is_booth(domain):
         return booth.parse(url)
+    if pixiv.is_pixiv(domain):
+        return pixiv.parse(url)
     domains = get_domains()
     site = next((key for key, value in domains.items() if value.lower() == domain), None)
     if site is None:
         raise ResolveError(
-            f"不支持的网站：{domain}（当前支持：{', '.join(domains.values())}、booth.pm，"
+            f"不支持的网站：{domain}（当前支持：{', '.join(domains.values())}、booth.pm、pixiv.net，"
             "前两个可在设置里修改域名）"
         )
     parts = [p for p in parsed.path.split("/") if p]
@@ -77,7 +80,7 @@ def build_file_list(post_json: Dict[str, Any], default_server: str) -> List[Dict
     previews = post_json.get("previews", []) or []
     post = post_json.get("post", post_json)
     if "files" in post:
-        return list(post["files"])  # already in the common form (BOOTH)
+        return list(post["files"])  # already in the common form (BOOTH, Pixiv)
     attachments = post.get("attachments", []) or []
     all_data = previews + attachments
     files: List[Dict[str, Any]] = []
@@ -148,6 +151,7 @@ SERVICE_LABELS = {
     "fansly": "Fansly",
     "candfans": "CandFans",
     "booth": "BOOTH",
+    "pixiv": "Pixiv",
 }
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -274,7 +278,12 @@ class Resolver:
         self.last_page_error = ""  # of the last tasks_for_post()
         self.relay = RelayLinks(self.names_of_post)
         self.booth = booth.Booth()
+        self.pixiv = pixiv.Pixiv()
         self._lock = threading.Lock()
+
+    def _own_reader(self, link: LinkInfo):
+        """The reader of a site that does not have the Kemono API."""
+        return {"booth": self.booth, "pixiv": self.pixiv}.get(link.site)
 
     # ----------------------------------------------------------- network
     def _warm(self, link: LinkInfo) -> None:
@@ -332,8 +341,8 @@ class Resolver:
 
     # ----------------------------------------------------------- profile
     def fetch_profile(self, link: LinkInfo, cancel: Optional[threading.Event] = None) -> Dict[str, Any]:
-        if link.site == "booth":
-            return {"name": link.user_id}  # shop names come with the items
+        if self._own_reader(link):
+            return {"name": link.user_id}  # the name comes with the items
         self._warm(link)
         profiles_path = PROFILES_PATH
         profiles: Dict[str, Any] = {}
@@ -361,8 +370,9 @@ class Resolver:
                    on_page: Callable[[List[PostEntry], int], None],
                    cancel: threading.Event) -> None:
         """Page through a profile; on_page(entries, page_number) per page."""
-        if link.site == "booth":
-            self.booth.list_items(link, on_page, lambda: _check(cancel))
+        reader = self._own_reader(link)
+        if reader:
+            reader.list_items(link, on_page, lambda: _check(cancel))
             return
         offset = 0
         page = 1
@@ -410,10 +420,14 @@ class Resolver:
         is only used when the site's listing shows the post unchanged, or
         when the site cannot be reached.
         """
-        if link.site == "booth":
-            if listing_item and not refresh:
+        reader = self._own_reader(link)
+        if reader:
+            if listing_item and "post" in listing_item and not refresh:
                 return listing_item
-            return self.booth.detail(post_id, lambda: _check(cancel))
+            # Listings lack the description, which the info file needs.
+            use_listed = not refresh and not self.config_provider().save_info
+            return reader.detail(post_id, lambda: _check(cancel),
+                                 listing_item if use_listed else None)
         cache = POST_CACHE / link.user_id / f"{post_id}.json"
         cached: Optional[Dict[str, Any]] = None
         if cache.exists():
@@ -543,6 +557,8 @@ class Resolver:
     def post_url(link: LinkInfo, post_id: str) -> str:
         if link.site == "booth":
             return booth.item_url(post_id)
+        if link.site == "pixiv":
+            return pixiv.item_url(post_id)
         return f"https://{link.domain}/{link.service}/user/{link.user_id}/post/{post_id}"
 
     def files_of(self, detail: Dict[str, Any], link: LinkInfo, post_id: str,

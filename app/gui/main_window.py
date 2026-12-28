@@ -13,11 +13,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.browser_link import BrowserLink
 from core.config import Config, get_domains, save_config
 from core.download_engine import DownloadEngine
 from core.local_index import is_page_only
+from core.pixiv import is_session
 from core.politeness import MAX_WORKERS
-from core.resolver import LinkInfo, Resolver, url_key
+from core.resolver import LinkInfo, ResolveError, Resolver, parse_link, url_key
+from core.secret_store import load_secret, save_secret
 from core.task_store import (
     DONE, DOWNLOADING, FAILED, MISSING, PAUSED, PREVIEW_ONLY, QUEUED, Task, TaskStore,
 )
@@ -45,6 +48,8 @@ class _Bridge(QObject):
     log = Signal(str)
     done = Signal(list, str)
     ask_adult = Signal()
+    ask_browser = Signal(object)  # a dict for the answer; Signal(dict) would copy it
+    page_from_browser = Signal(str, str)  # address, Pixiv session or ""
 
 
 class MainWindow(QMainWindow):
@@ -63,6 +68,10 @@ class MainWindow(QMainWindow):
         # The asking worker thread waits until the question is answered.
         self._bridge.ask_adult.connect(self._ask_adult, Qt.BlockingQueuedConnection)
         self.resolver.booth.confirm_adult = self._confirm_adult
+        self.resolver.pixiv.set_session(load_secret("pixiv_session"))
+        self._bridge.ask_browser.connect(self._ask_browser, Qt.BlockingQueuedConnection)
+        self._bridge.page_from_browser.connect(self._on_page_from_browser)
+        self.browser_link = None
 
         self.setWindowTitle("ArchiveLoader")
         self.resize(1400, 820)
@@ -96,6 +105,12 @@ class MainWindow(QMainWindow):
         elif recovered:
             self._log(f"继续上次未完成的 {recovered} 个任务。")
         self.engine.start()
+        try:
+            self.browser_link = BrowserLink(
+                self._page_from_browser, self._confirm_browser,
+                lambda: load_secret("browser_key"), lambda key: save_secret("browser_key", key))
+        except OSError as error:
+            self._log(f"浏览器插件暂时连不上本程序（可能已经开了一个 ArchiveLoader）：{error}")
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
@@ -212,6 +227,14 @@ class MainWindow(QMainWindow):
             self._retry_missing)
         task_menu.addSeparator()
         task_menu.addAction("清除已完成").triggered.connect(self._clear_done)
+
+        account_menu = menu.addMenu("账号")
+        account_menu.addAction("登录 Pixiv……").triggered.connect(self._login_pixiv)
+        self.logout_action = account_menu.addAction("退出 Pixiv 登录")
+        self.logout_action.triggered.connect(lambda: self._set_pixiv_session(""))
+        self.logout_action.setEnabled(self.resolver.pixiv.logged_in)
+        account_menu.addSeparator()
+        account_menu.addAction("断开浏览器插件").triggered.connect(self._disconnect_browser)
 
         menu.addMenu("设置").addAction("打开设置……").triggered.connect(self._open_settings)
         help_menu = menu.addMenu("帮助")
@@ -401,7 +424,7 @@ class MainWindow(QMainWindow):
         groups: Dict[tuple, List[Task]] = defaultdict(list)
         for task in tasks:
             groups[(task.site, task.service, task.user_id, task.post_id)].append(task)
-        domains = {**get_domains(), "booth": "booth.pm"}
+        domains = {**get_domains(), "booth": "booth.pm", "pixiv": "www.pixiv.net"}
         updated = incomplete = errors = 0
         gone: List[int] = []
         for (site, service, user_id, post_id), group in groups.items():
@@ -501,6 +524,68 @@ class MainWindow(QMainWindow):
         os.makedirs(root, exist_ok=True)
         self._open_path(root)
 
+    # ==================================================== browser extension
+    def _page_from_browser(self, url: str, session: str) -> str:
+        """Called by the browser link's threads. Returns an error text or ""."""
+        try:
+            link = parse_link(url)
+        except ResolveError as error:
+            return str(error)
+        use = session if link.site == "pixiv" and is_session(session) else ""
+        self._bridge.page_from_browser.emit(url, use)
+        return ""
+
+    def _on_page_from_browser(self, url: str, session: str) -> None:
+        if session and session != self.resolver.pixiv.session:
+            self._set_pixiv_session(session)
+        self._log(f"来自浏览器：{url}")
+        self.add_panel.open_link(url)
+        self._come_to_front()
+
+    def _confirm_browser(self) -> bool:
+        answer: Dict[str, bool] = {}
+        self._bridge.ask_browser.emit(answer)
+        return answer.get("allowed", False)
+
+    def _ask_browser(self, answer: Dict[str, bool]) -> None:
+        self._come_to_front()
+        reply = QMessageBox.question(
+            self, "连接浏览器插件",
+            "浏览器插件“流光”请求连接 ArchiveLoader。\n\n"
+            "允许后，在插件里点“交给 ArchiveLoader”，会把当前网页的地址发过来；"
+            "Pixiv 网页还会带上浏览器里的登录状态。只在这台电脑上传递。\n\n"
+            "刚才是你在插件里点的吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        answer["allowed"] = reply == QMessageBox.Yes
+        self._log("已连接浏览器插件" if answer["allowed"] else "已拒绝浏览器插件的连接")
+
+    def _disconnect_browser(self) -> None:
+        if self.browser_link:
+            self.browser_link.forget()
+        self._log("已断开浏览器插件，下次使用时会重新询问")
+
+    def _come_to_front(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def _login_pixiv(self) -> None:
+        from .pixiv_login import PixivLoginDialog
+        dialog = PixivLoginDialog(self)
+        if dialog.exec():
+            self._set_pixiv_session(dialog.session)
+            self._log("请重新解析链接")
+        dialog.deleteLater()
+
+    def _set_pixiv_session(self, value: str) -> None:
+        self.resolver.pixiv.set_session(value)
+        self.logout_action.setEnabled(self.resolver.pixiv.logged_in)
+        try:
+            save_secret("pixiv_session", value)
+        except OSError as error:
+            self._log(f"登录状态没能保存到本机，下次启动需要重新登录：{error}")
+        self._log("已登录 Pixiv" if value else "已清除本机的 Pixiv 登录状态")
+
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.config, self)
         if dialog.exec():
@@ -530,6 +615,8 @@ class MainWindow(QMainWindow):
     # ============================================================ close
     def closeEvent(self, event) -> None:
         self.timer.stop()
+        if self.browser_link:
+            self.browser_link.close()
         self.add_panel.shutdown()
         self.engine.shutdown()
         self.store.close()

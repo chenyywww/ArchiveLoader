@@ -209,7 +209,8 @@ class Booth:
             address = next_page(text, address)
             page += 1
 
-    def detail(self, item_id: str, check: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+    def detail(self, item_id: str, check: Optional[Callable[[], None]] = None,
+               _listed: Any = None) -> Dict[str, Any]:
         try:
             item = self._get(item_url(item_id) + ".json", check).json()
         except ValueError as error:
